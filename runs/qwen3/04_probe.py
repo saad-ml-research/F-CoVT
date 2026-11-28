@@ -55,6 +55,7 @@ ap.add_argument("--curve", action="store_true", help="print the full LA curve (r
 ap.add_argument("--la", default="0,0.25,0.5,0.75,1,1.5,2,2.5,3,4,5", help="logit-adjustment strengths; picked on held-out TRAIN")
 ap.add_argument("--fuse", default="", help='late fusion of val predictions: "rowA|rowB,..." (sum of log-probs)')
 ap.add_argument("--text", default="", help="text.pt from 11_text_feats.py: enables +hX (true text) / +hXP (predicted text)")
+ap.add_argument("--gen_fut", default="", help="gen_fut.pt from 18_future_diffusion.py: rows oracle@<name> = the oracle reading IMAGINED futures (mean probability over the samples)")
 ap.add_argument("--experts", default="", help="name=path,... from 17_frame_experts.py: rows ex_<name><k>_..._kd (single-frame expert tokens on the no-history model)")
 ap.add_argument("--dino", default="", help="dino.pt from 16_dino_grid.py: rows dino_* / both_* (plain-ViT frame tokens, group d_rec)")
 ap.add_argument("--recog", default="", help="recog.pt from 06_recog.py: enables history rows (+hT, +hTP, +hP)")
@@ -195,6 +196,12 @@ def gpu_data(layer):
                 x = TX[s][k].float(); x = torch.cat([x, torch.ones_like(x[..., :1])], -1)   # 4097-d: marks text tokens
                 out[s]["txt_" + src] = x.half().to(dev)
             out[s]["txt_m"] = TX[s]["mask"].to(dev)
+    if a.gen_fut:
+        GF = torch.load(a.gen_fut)["validation"]
+        assert torch.equal(GF["y"], Q["validation"]["y"]), "imagined futures and VLM bank differ"
+        for k in [k for k in GF if k != "y"]:
+            out["validation"]["gf_" + k] = ((GF[k].float() - mt) / st).half().to(dev)       # [n, K, 8, 2048], standardized like t_fut
+            print(f"imagined futures {k}: {tuple(GF[k].shape)}", flush=True)
     for spec in [x for x in a.experts.split(",") if x]:
         ename, epath = spec.split("=")
         EB = torch.load(epath)
@@ -546,6 +553,30 @@ def curve(name, val_lp, y_val):
         CURVES[name][t].append(scores([val_lp[j].float() - t * LOGP[j] for j in range(3)], y_val))
 res = collections.defaultdict(list)
 VAL, TIMES, t_start = {}, {}, time.time()
+IMAG = []                      # oracle@<name> rows (imagined futures)
+
+
+def imagine_eval(tm, D, seed):
+    """the trained oracle reads each imagined future instead of the real one; probabilities averaged over samples."""
+    Dv0 = D["validation"]
+    for gname in sorted(k[3:] for k in Dv0 if k.startswith("gf_")):
+        G = Dv0["gf_" + gname]; acc = None
+        for k in range(G.shape[1]):
+            Dv = dict(Dv0); Dv["t_fut"] = G[:, k]
+            lp = [F.log_softmax(o, -1) for o in predict(tm, Dv, ROWS["oracle"])]
+            acc = lp if acc is None else [torch.logaddexp(x, y) for x, y in zip(acc, lp)]
+        lp = [x - math.log(G.shape[1]) for x in acc]
+        nm = f"oracle@{gname}"; VAL[nm] = [x.half() for x in lp]
+        if nm not in IMAG:
+            IMAG.append(nm)
+        r = scores(lp, Dv0["y"]); res[nm].append(r)
+        print(f"{nm:12s} seed {seed}: verb {r['verb']:5.1f}  object {r['noun']:5.1f}  action {r['action']:4.1f}"
+              f"  top-1 {r['action_top1']:4.1f}  top-5 acc {r['action_top5']:4.1f}  ({G.shape[1]} imagined futures)", flush=True)
+        if a.curve:
+            curve(nm, VAL[nm], Dv0["y"])
+        if a.save_val:
+            os.makedirs(a.save_val, exist_ok=True)
+            torch.save([x.cpu() for x in VAL[nm]], os.path.join(a.save_val, f"{nm}_seed{seed - a.seed0}.pt"))
 def _teacher_of(r_):
     b = r_.split("@")[0].split("#")[0].split("+")[0]
     if not b.endswith(("_kd", "_kdH", "_kdP", "_kdF", "_kdPF", "_kdPA")):
@@ -589,6 +620,8 @@ for seed in range(a.seed0, a.seed0 + a.seeds):
                 for p in tm.parameters():
                     p.requires_grad_(False)
                 teachers[tk] = (tm, TEACH[tk][1], "true:8")
+                if a.gen_fut and tk == "oracle":
+                    imagine_eval(tm, D, seed)
             t_ = time.time()
             r, _ = train(name, base, D, seed, fi, ho, teacher=teachers[tk], rlv=rlv)
         else:
@@ -617,14 +650,14 @@ for seed in range(a.seed0, a.seed0 + a.seeds):
               f"  top-1 {r['action_top1']:4.1f}  (late fusion)", flush=True)
         if a.curve:
             curve(f"{A}|{B}", fl, D["validation"]["y"])
-        if TAUS:
+        if TAUS and A in HO and B in HO:
             fh = [HO[A][j].float() + HO[B][j].float() for j in range(3)]
             rl = logit_adjust(fl, fh, D["train"]["y"][ho], D["validation"]["y"]); res[f"{A}|{B} +LA"].append(rl)
             print(f"{A + '|' + B + ' +LA':24s} seed {seed}: verb {rl['verb']:5.1f}  object {rl['noun']:5.1f}  action {rl['action']:4.1f}"
                   f"  top-1 {rl['action_top1']:4.1f}  tau {rl['tau']}", flush=True)
 
 print(f"\n({a.seeds} seeds, mean +- sd; class-mean top-5 recall on validation_challenge, camera C10119)")
-for name in [t for t in TEACH if t in res] + [x for r_ in rows + [f"{A}|{B}" for A, B in FUSE] for x in (r_, r_ + " +LA") if x in res]:
+for name in [t for t in TEACH if t in res] + IMAG + [x for r_ in rows + [f"{A}|{B}" for A, B in FUSE] for x in (r_, r_ + " +LA") if x in res]:
     rs = res[name]
     ms = lambda k: (lambda t: f"{t.mean():5.1f} +- {t.std():3.1f}")(torch.tensor([r[k] for r in rs]))   # noqa: E731
     print(f"{name:12s} verb {ms('verb')} | object {ms('noun')} | action {ms('action')} | action top-1 {ms('action_top1')}"
