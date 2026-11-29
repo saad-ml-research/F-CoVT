@@ -90,6 +90,7 @@ ROWS["fuse_noqh_kd"] = ["q_rec", "t_hist", "t_rec"]
 ROWS["fuse_t30_kd"] = ["q_hist", "q_rec", "t_hist:15", "t_rec"]
 ROWS["fuse_t10_kd"] = ["q_hist", "q_rec", "t_hist:5", "t_rec"]
 ROWS["fuse_t10_noqh_kd"] = ["q_rec", "t_hist:5", "t_rec"]
+ROWS["fuse_t10_noqh"] = ROWS["fuse_t10_noqh_kd"]                   # same model WITHOUT the oracle teacher (teacher ablation)
 ROWS["fuse_t30_noqh_kd"] = ["q_rec", "t_hist:15", "t_rec"]
 # plain ViT (DINOv2, 3 x 3 grid of the 4 recent frames) instead of / next to the VLM frames; tsm_t10 = no frame tokens at all
 ROWS["dino_t10_kd"] = ["d_rec", "t_hist:5", "t_rec"]
