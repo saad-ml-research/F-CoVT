@@ -97,8 +97,13 @@ ROWS["dino_t10_kd"] = ["d_rec", "t_hist:5", "t_rec"]
 ROWS["both_t10_kd"] = ["q_rec", "d_rec", "t_hist:5", "t_rec"]
 ROWS["tsm_t10_kd"] = ["t_hist:5", "t_rec"]
 # single-frame vision experts (17_frame_experts.py) on the no-history model: ex_dino9_sam4_kd = + 9 DINOv2 + 4 SAM tokens
+ROWS["tsm_t10"] = ["t_hist:5", "t_rec"]; ROWS["vlm_rec"] = ["q_rec"]; ROWS["vlm_rec_kd"] = ["q_rec"]
+MDROP = {}                     # row base -> share of training examples whose TSM tokens are hidden (modality dropout)
 for _r in a.rows.split(","):
     _b = _r.split("@")[0].split("#")[0].split("+")[0]
+    _md = re.fullmatch(r"(.+)_mdT(\d+)_kd", _b)                  # fuse_t10_noqh_mdT50_kd = main model, TSM hidden in 50% of
+    if _md:                                                       # training examples (never at test time)
+        ROWS[_b] = ROWS[_md.group(1) + "_kd"]; MDROP[_b] = int(_md.group(2)) / 100
     if _b.startswith("ex_") and _b.endswith("_kd"):
         _t = _b[3:-3].split("_")
         for _x in _t:
@@ -492,10 +497,16 @@ def train(name, base, D, seed, fi, ho, teacher=None, rlv=""):
         perm = fi[torch.randperm(len(fi), device=dev)]
         for s in range(0, len(perm), a.bs):
             b = perm[s:s + a.bs]
+            tk = tokens(D["train"], groups, b, htr)
+            if MDROP.get(base):                                   # modality dropout: hide all TSM tokens of some examples
+                xs_, msk_, kinds_, posi_ = tk
+                tsm_ = (kinds_ == GROUPS["t_hist"]) | (kinds_ == GROUPS["t_rec"])
+                hide = torch.rand(len(b), device=dev) < MDROP[base]
+                tk = (xs_, msk_ & ~(hide[:, None] & tsm_[None, :]), kinds_, posi_)
             if use_aux:
-                lg, fc = m(*tokens(D["train"], groups, b, htr), want_aux=True)
+                lg, fc = m(*tk, want_aux=True)
             else:
-                lg = m(*tokens(D["train"], groups, b, htr))
+                lg = m(*tk)
             loss = sum(focal(lg[j], D["train"]["y"][b, j]) for j in range(3))
             if use_aux:
                 loss = loss + a.lam_hand * hand_forecast_loss(fc, D["train"]["p_fut"][b])
@@ -518,6 +529,9 @@ def train(name, base, D, seed, fi, ho, teacher=None, rlv=""):
     VAL[name] = [F.log_softmax(o, -1).half() for o in lg]                 # kept for late fusion
     HO[name] = [F.log_softmax(o, -1).half() for o in predict(m, D["train"], groups, ho, hte)]
     r = scores(lg, D["validation"]["y"]); r["epoch"] = best[2]
+    hh = scores([x.float() for x in HO[name]], D["train"]["y"][ho])     # same model on held-out TRAIN segments
+    print(f"  [gap] {name} seed {seed}: held-out train action {hh['action']:4.1f} verb {hh['verb']:4.1f} object {hh['noun']:4.1f}"
+          f" | validation action {r['action']:4.1f} verb {r['verb']:4.1f} object {r['noun']:4.1f}", flush=True)
     return r, m
 
 
