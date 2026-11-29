@@ -97,11 +97,21 @@ def breakdown(name, S, tau=0.0):
     print(f"  {name:40s} " + " | ".join(cells))
 
 
+def _load(row, s_):
+    """one seed's [action, verb, noun] log-probs; 'A&B' = post-hoc product of experts of two saved rows (equal weight)."""
+    out = None
+    for part in row.split("&"):
+        v = torch.load(os.path.join(a.val_dir, f"{part.replace('|', '_')}_seed{s_}.pt"))
+        d = {"action": v[0].float().numpy()[sel], "verb": v[1].float().numpy()[sel], "object": v[2].float().numpy()[sel]}
+        d = {k: lsm(x) for k, x in d.items()}
+        out = d if out is None else {k: out[k] + d[k] for k in d}
+    return out
+
+
 def ours(row, seeds):
     acc = None
     for s_ in seeds:
-        v = torch.load(os.path.join(a.val_dir, f"{row.replace('|', '_')}_seed{s_}.pt"))     # [action, verb, noun] log-probs
-        d = {"action": v[0].float().numpy()[sel], "verb": v[1].float().numpy()[sel], "object": v[2].float().numpy()[sel]}
+        d = _load(row, s_)
         acc = d if acc is None else {k: acc[k] + d[k] for k in d}
     return {k: lsm(acc[k] / len(seeds)) for k in acc}
 
@@ -112,7 +122,7 @@ print(f"{len(sel)} validation segments matched")
 print(fmt("TempAgg (official)", score(TA)))
 BREAK = [("TempAgg (official)", TA)]
 for row in a.rows.split(","):
-    seeds = [s_ for s_ in range(a.seeds) if os.path.exists(os.path.join(a.val_dir, f"{row.replace('|', '_')}_seed{s_}.pt"))]
+    seeds = [s_ for s_ in range(a.seeds) if all(os.path.exists(os.path.join(a.val_dir, f"{p_.replace('|', '_')}_seed{s_}.pt")) for p_ in row.split("&"))]
     assert seeds, f"no saved predictions for {row}"
     single = [score(ours(row, [s_])) for s_ in seeds]
     m = {k: np.mean([r[k] for r in single]) for k in single[0]}
