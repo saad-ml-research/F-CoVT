@@ -55,6 +55,7 @@ ap.add_argument("--curve", action="store_true", help="print the full LA curve (r
 ap.add_argument("--la", default="0,0.25,0.5,0.75,1,1.5,2,2.5,3,4,5", help="logit-adjustment strengths; picked on held-out TRAIN")
 ap.add_argument("--fuse", default="", help='late fusion of val predictions: "rowA|rowB,..." (sum of log-probs)')
 ap.add_argument("--text", default="", help="text.pt from 11_text_feats.py: enables +hX (true text) / +hXP (predicted text)")
+ap.add_argument("--ho_rec", default="", help="a101_vlm train.json: pick the held-out 10%% by RECORDING (whole videos) instead of by segment")
 ap.add_argument("--gen_fut", default="", help="gen_fut.pt from 18_future_diffusion.py: rows oracle@<name> = the oracle reading IMAGINED futures (mean probability over the samples)")
 ap.add_argument("--experts", default="", help="name=path,... from 17_frame_experts.py: rows ex_<name><k>_..._kd (single-frame expert tokens on the no-history model)")
 ap.add_argument("--dino", default="", help="dino.pt from 16_dino_grid.py: rows dino_* / both_* (plain-ViT frame tokens, group d_rec)")
@@ -619,6 +620,14 @@ for seed in range(a.seed0, a.seed0 + a.seeds):
         S = torch.tensor(json.load(open(a.train_subset)))
         perm = S[torch.randperm(len(S), generator=torch.Generator().manual_seed(seed))].to(dev)
     ho, fi = perm[: len(perm) // 10], perm[len(perm) // 10:]
+    if a.ho_rec:                                                  # held-out = every segment of 10% of the training videos
+        seqs = [q["seq"] for q in json.load(open(a.ho_rec))]
+        assert len(seqs) == len(Q["train"]["y"]), "train.json and banks differ"
+        uniq = sorted(set(seqs)); g_ = torch.Generator().manual_seed(seed)
+        pick = {uniq[i] for i in torch.randperm(len(uniq), generator=g_)[: max(1, len(uniq) // 10)].tolist()}
+        isho = torch.tensor([sq in pick for sq in seqs], device=dev)
+        ho, fi = perm[isho[perm]], perm[~isho[perm]]
+        print(f"held-out by recording: {len(pick)} of {len(uniq)} videos, {len(ho)} segments", flush=True)
     teachers = {}
     for name in rows:
         base, layer = (name.split("@") + ["27"])[:2]
