@@ -98,6 +98,7 @@ ROWS["both_t10_kd"] = ["q_rec", "d_rec", "t_hist:5", "t_rec"]
 ROWS["tsm_t10_kd"] = ["t_hist:5", "t_rec"]
 # single-frame vision experts (17_frame_experts.py) on the no-history model: ex_dino9_sam4_kd = + 9 DINOv2 + 4 SAM tokens
 ROWS["tsm_t10"] = ["t_hist:5", "t_rec"]; ROWS["vlm_rec"] = ["q_rec"]; ROWS["vlm_rec_kd"] = ["q_rec"]
+ROWS["fusel_t10_noqh_kd"] = ["q_last", "q_rec", "t_hist:5", "t_rec"]     # + the VLM's last-token ("what next") state
 MDROP = {}                     # row base -> share of training examples whose TSM tokens are hidden (modality dropout)
 for _r in a.rows.split(","):
     _b = _r.split("@")[0].split("#")[0].split("+")[0]
