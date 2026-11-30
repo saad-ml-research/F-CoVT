@@ -14,6 +14,13 @@ row hlab = history labels only):
   oracle    TSM history + recent + REAL future (cheating ceiling; the teacher)
   fuse_kd   rung 4: fuse student + KD from the oracle teacher (weight --lam_kd, temperature --T)
   tsm_kd    reference: TSM student + the same teacher
+Past-action labels in training (teacher forcing family; all use the recognizer's soft labels at test time):
+  +hTS    TRUE labels in training (pure teacher forcing)      +hM50S  each past label true with p = 50%, else soft
+  +hAS    p(true) falls 1 -> 0 over the first --tf_end of training (scheduled sampling)
+  +hSc    soft labels in + a correction loss: every history token also predicts the TRUE label of its past action
+  *_kdB   two teachers: oracle (sees the future) + pastT (sees only the true past labels), same total KD weight
+  fusec_* label-aware action head: action score + its verb's + its object's scores (trained end to end)
+  row#hit / row#bal ...  GRPO on top of row (starts from row's weights when row is listed before it)
 The VLM and TSM banks list the same segments in the same order (checked on the labels).
 usage: python 04_probe.py /workspace/outputs/q3_feats /workspace/outputs/tsm_bank
        [--rows q_last,q_rec,q_hist@18,q_hist@27,q_hist@36,fuse,fuse_kd,tsm_hist,tsm_kd] [--seeds 3]
@@ -55,6 +62,8 @@ ap.add_argument("--curve", action="store_true", help="print the full LA curve (r
 ap.add_argument("--la", default="0,0.25,0.5,0.75,1,1.5,2,2.5,3,4,5", help="logit-adjustment strengths; picked on held-out TRAIN")
 ap.add_argument("--fuse", default="", help='late fusion of val predictions: "rowA|rowB,..." (sum of log-probs)')
 ap.add_argument("--text", default="", help="text.pt from 11_text_feats.py: enables +hX (true text) / +hXP (predicted text)")
+ap.add_argument("--lam_corr", type=float, default=0.5, help="weight of the history-correction loss (rows +hSc)")
+ap.add_argument("--tf_end", type=float, default=0.6, help="+hAS rows: share of training after which the past labels are fully predicted (true -> soft)")
 ap.add_argument("--ho_rec", default="", help="a101_vlm train.json: pick the held-out 10%% by RECORDING (whole videos) instead of by segment")
 ap.add_argument("--gen_fut", default="", help="gen_fut.pt from 18_future_diffusion.py: rows oracle@<name> = the oracle reading IMAGINED futures (mean probability over the samples)")
 ap.add_argument("--experts", default="", help="name=path,... from 17_frame_experts.py: rows ex_<name><k>_..._kd (single-frame expert tokens on the no-history model)")
@@ -100,6 +109,9 @@ ROWS["tsm_t10_kd"] = ["t_hist:5", "t_rec"]
 # single-frame vision experts (17_frame_experts.py) on the no-history model: ex_dino9_sam4_kd = + 9 DINOv2 + 4 SAM tokens
 ROWS["tsm_t10"] = ["t_hist:5", "t_rec"]; ROWS["vlm_rec"] = ["q_rec"]; ROWS["vlm_rec_kd"] = ["q_rec"]
 ROWS["fusel_t10_noqh_kd"] = ["q_last", "q_rec", "t_hist:5", "t_rec"]     # + the VLM's last-token ("what next") state
+ROWS["fuse_t10_noqh_kdH"] = ROWS["fuse_t10_noqh_kd"]              # teacher = oracle that also sees the TRUE past labels
+ROWS["fuse_t10_noqh_kdB"] = ROWS["fuse_t10_noqh_kd"]              # two teachers: oracle (future) + pastT (true past labels)
+ROWS["fusec_t10_noqh_kd"] = ROWS["fuse_t10_noqh_kd"]              # label-aware action head (verb + object scores added)
 MDROP = {}                     # row base -> share of training examples whose TSM tokens are hidden (modality dropout)
 for _r in a.rows.split(","):
     _b = _r.split("@")[0].split("#")[0].split("+")[0]
@@ -118,7 +130,8 @@ ROWS["tsm_kdP"], ROWS["tsm_kdF"], ROWS["tsm_kdPF"] = ROWS["tsm_kd"] + ["p_past"]
 # teachers: oracle = TSM past + real future; oracleH = the same + the TRUE past-action labels (privileged)
 ROWS["oracleP"] = ROWS["oracle"] + ["p_past", "p_fut"]
 TEACH = {"oracle": ("oracle", ROWS["oracle"]), "oracleH": ("oracle+hT8", ROWS["oracle"] + ["h"]),
-         "oracleP": ("oracleP", ROWS["oracleP"])}   # oracleH: last 8 true labels
+         "oracleP": ("oracleP", ROWS["oracleP"]),   # oracleH: last 8 true labels
+         "pastT": ("hlab+hT8", ROWS["hlab"] + ["h"])}   # pastT: ONLY the last 8 true past labels (no video, no future)
 # history modes (row suffix): labels of the past actions used in (training, validation)
 HMODE = {"hT": ("true", "true"), "hTP": ("true", "pred"), "hP": ("pred", "pred"), "hS": ("soft", "soft"),
          "hV": ("seg", "seg"), "hX": ("txtT", "txtT"), "hXP": ("txtP", "txtP")}   # hX / hXP: history as text (11_text_feats.py)       # hV = aligned video history: TSM features of each past action segment
@@ -136,6 +149,11 @@ def hmode(hm):
     if mn:                                                # PREDICTED labels at test (AAG+-style); _3 = last 3 steps
         L = int(mn.group(3) or 8)
         return (f"n{mn.group(1)}:{L}", f"pred:{L}" if mn.group(2) else f"n{mn.group(1)}:{L}")
+    mf = re.fullmatch(r"h(TS|AS|M(\d+)S)(\d*)", hm)       # teacher forcing: TRUE past labels in training, soft at test.
+    if mf:                                                # hTS = always true; hM50S = each label true with p = 50%;
+        L = int(mf.group(3) or 8)                         # hAS = p falls 1 -> 0 during training (scheduled sampling)
+        src = "mix100" if mf.group(1) == "TS" else "ann" if mf.group(1) == "AS" else f"mix{mf.group(2)}"
+        return (f"{src}:{L}", f"soft:{L}")
     m = re.fullmatch(r"(hTP|hT|hP|hS|hV|hXP|hX)(\d*)", hm)
     L = int(m.group(2) or 8)
     return tuple(f"{src}:{L}" for src in HMODE[m.group(1)])
@@ -289,7 +307,14 @@ def tokens(D, groups, idx, hsrc="true:8"):
                 n = x.shape[1]; xs.append(x); ms.append(m)
                 kinds.append(torch.full((n,), GROUPS[g], device=dev)); posi.append(torch.arange(n, device=dev))
                 continue
-            if src in ("soft", "seg"):
+            if src.startswith("mix") or src == "ann":           # each past action = its TRUE label (one-hot) with probability
+                H = D["h_idx"][idx][:, -L:]; ok = H >= 0        # p, else the recognizer's probabilities; same input layer
+                soft = D["prob"][H.clamp(min=0)].float() * ok[..., None]
+                lab = D["h_true"][idx][:, -L:]                  # [B, L, 3]; missing slots hold the pad id -> all-zero rows
+                hard = torch.cat([F.one_hot(lab[..., j], n + 1)[..., :n] for j, n in enumerate(SIZES)], -1).float()
+                p = TFP[0] if src == "ann" else int(src[3:]) / 100
+                x = torch.where((torch.rand(H.shape, device=dev) < p)[..., None], hard, soft)
+            elif src in ("soft", "seg"):
                 H = D["h_idx"][idx][:, -L:]
                 x = D["prob" if src == "soft" else "seg"][H.clamp(min=0)] * (H >= 0)[..., None]
             else:
@@ -314,7 +339,7 @@ def tokens(D, groups, idx, hsrc="true:8"):
 
 
 class Probe(nn.Module):
-    def __init__(self, aux=False):
+    def __init__(self, aux=False, corr=False, comp=False):
         super().__init__()
         d = a.d
         self.inq = nn.Sequential(nn.LayerNorm(4096), nn.Linear(4096, d))
@@ -338,6 +363,11 @@ class Probe(nn.Module):
         self.qnorm = nn.LayerNorm(d)
         self.drop = nn.Dropout(a.drop)
         self.outs = nn.ModuleList(nn.Linear(d, n) for n in SIZES)
+        self.comp = comp                 # created last, so the other layers start exactly as in the plain rows
+        if corr:                         # history correction: the true label of each past action, from its token's state
+            self.hc = nn.ModuleList(nn.Linear(d, n) for n in SIZES)
+        if comp:
+            self.cs = nn.Parameter(torch.ones(()))
 
     def embed(self, x):
         if x.dtype == torch.long:                                       # hard labels
@@ -359,7 +389,7 @@ class Probe(nn.Module):
             return sum(p @ e.weight[:n] for p, e, n in zip(parts, self.hemb, SIZES))
         return (self.inq if x.shape[-1] == 4096 else self.int)(x.float())
 
-    def forward(self, xs, mask, kinds, posi, want_aux=False):
+    def forward(self, xs, mask, kinds, posi, want_aux=False, want_tok=False):
         h = torch.cat([self.embed(x) for x in xs], 1)
         h = h + self.kind(kinds) + self.pos(posi)
         pad = ~mask
@@ -370,6 +400,10 @@ class Probe(nn.Module):
         q, _ = self.xattn(qs, h, h, key_padding_mask=pad)
         q = self.drop(self.qnorm(q))
         outs = [self.outs[j](q[:, j]) for j in range(3)]
+        if self.comp:                    # label-aware: an action's score also gets its verb's and its object's scores
+            outs[0] = outs[0] + self.cs * (outs[1][:, A2V] + outs[2][:, A2O]) * AMAP
+        if want_tok:
+            return outs, h
         if want_aux:
             return outs, self.outa(q[:, 3]).view(len(h), 8, HDIM[0])
         return outs
@@ -484,40 +518,64 @@ def hand_forecast_loss(pred, target):
     return (((p - t) ** 2) * w).sum() / (w.sum() * t.shape[-1]).clamp(min=1)
 
 
-def train(name, base, D, seed, fi, ho, teacher=None, rlv=""):
+def train(name, base, D, seed, fi, ho, teacher=None, rlv="", teacher2=None):
     torch.manual_seed(seed)
+    full = name.split("#")[0]                                 # the row without its GRPO reward
     base, _, hm = base.partition("+")
+    corr = bool(re.fullmatch(r"hS\d*c", hm))                  # +hSc: soft history + correction loss
+    hm = hm[:-1] if corr else hm
     use_aux = base.endswith("PA")
     groups = ROWS[base] + (["h"] if hm else [])
     htr, hte = hmode(hm) if hm else ("true:8", "true:8")
-    m = Probe(aux=use_aux).to(dev)
+    hsel = hte if htr.startswith(("mix", "ann")) else htr     # teacher-forcing rows: epoch picked under the TEST-time history
+    m = Probe(aux=use_aux, corr=corr, comp=base.startswith("fusec_")).to(dev)
+    nb = math.ceil(len(fi) / a.bs)
     opt = torch.optim.AdamW(m.parameters(), lr=a.lr, weight_decay=a.wd)
-    sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.epochs * math.ceil(len(fi) / a.bs), pct_start=0.1)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.epochs * nb, pct_start=0.1)
     best = (-1.0, None, 0)
-    for ep in range(a.epochs):
+    reuse = bool(rlv) and (full, seed) in SUP                 # GRPO row: start from its base row's trained weights
+    if reuse:
+        best = (0.0,) + SUP[(full, seed)]
+    for ep in range(0 if reuse else a.epochs):
         m.train()
         perm = fi[torch.randperm(len(fi), device=dev)]
         for s in range(0, len(perm), a.bs):
             b = perm[s:s + a.bs]
+            if htr.startswith("ann"):                             # scheduled sampling: P(true past label) falls 1 -> 0
+                TFP[0] = max(0.0, 1.0 - (ep * nb + s // a.bs) / max(1.0, a.tf_end * a.epochs * nb))
             tk = tokens(D["train"], groups, b, htr)
             if MDROP.get(base):                                   # modality dropout: hide all TSM tokens of some examples
                 xs_, msk_, kinds_, posi_ = tk
                 tsm_ = (kinds_ == GROUPS["t_hist"]) | (kinds_ == GROUPS["t_rec"])
                 hide = torch.rand(len(b), device=dev) < MDROP[base]
                 tk = (xs_, msk_ & ~(hide[:, None] & tsm_[None, :]), kinds_, posi_)
-            if use_aux:
+            if corr:
+                lg, htok = m(*tk, want_tok=True)
+            elif use_aux:
                 lg, fc = m(*tk, want_aux=True)
             else:
                 lg = m(*tk)
             loss = sum(focal(lg[j], D["train"]["y"][b, j]) for j in range(3))
+            if corr:                                              # each history token also predicts the TRUE label of its past action
+                Lc = int(htr.split(":")[1])
+                okc = D["train"]["h_idx"][b][:, -Lc:] >= 0
+                if okc.any():
+                    hv = htok[:, tk[2] == GROUPS["h"]][okc]
+                    labc = D["train"]["h_true"][b][:, -Lc:][okc]
+                    loss = loss + a.lam_corr * sum(F.cross_entropy(m.hc[j](hv).float(), labc[:, j]) for j in range(3))
             if use_aux:
                 loss = loss + a.lam_hand * hand_forecast_loss(fc, D["train"]["p_fut"][b])
             if teacher is not None:
                 with torch.no_grad():
                     teacher[0].eval(); t = teacher[0](*tokens(D["train"], teacher[1], b, teacher[2]))
-                loss = loss + a.lam_kd * kd_loss(lg, t)
+                if teacher2 is None:
+                    loss = loss + a.lam_kd * kd_loss(lg, t)
+                else:                                             # two privileged teachers, same total distillation weight
+                    with torch.no_grad():
+                        teacher2[0].eval(); t2 = teacher2[0](*tokens(D["train"], teacher2[1], b, teacher2[2]))
+                    loss = loss + a.lam_kd * 0.5 * (kd_loss(lg, t) + kd_loss(lg, t2))
             opt.zero_grad(); loss.backward(); opt.step(); sched.step()
-        h = scores(predict(m, D["train"], groups, ho, htr), D["train"]["y"][ho])
+        h = scores(predict(m, D["train"], groups, ho, hsel), D["train"]["y"][ho])
         sel = (h["verb"] + h["noun"] + h["action"]) / 3
         if sel > best[0]:
             best = (sel, copy.deepcopy(m.state_dict()), ep + 1)
@@ -526,7 +584,28 @@ def train(name, base, D, seed, fi, ho, teacher=None, rlv=""):
             print(f"  [{name} seed {seed}] epoch {ep + 1:3d}  held-out mean recall {sel:5.1f}{' *' if best[2] == ep + 1 else '  '}"
                   f"  val verb {v['verb']:5.1f}  object {v['noun']:5.1f}  action {v['action']:4.1f}", flush=True)
     m.load_state_dict(best[1])
+    if not rlv and full in RLBASES:
+        SUP[(full, seed)] = (best[1], best[2])
     rl_ep = grpo(m, D, groups, htr, fi, ho, teacher, rlv, seed) if rlv else None
+    if rlv:
+        print(f"    [GRPO {rlv} seed {seed}] kept RL epoch {rl_ep} (0 = the supervised model){' | started from the base row' if reuse else ''}", flush=True)
+    if corr:                                                  # are the corrected past labels better than the recognizer's?
+        with torch.no_grad():
+            m.eval(); Dv = D["validation"]; Lc = int(hte.split(":")[1]); c_ = torch.zeros(2, 3, device=dev); n_ = 0
+            for s in range(0, len(Dv["y"]), 512):
+                iv = torch.arange(s, min(s + 512, len(Dv["y"])), device=dev)
+                okc = Dv["h_idx"][iv][:, -Lc:] >= 0
+                if not okc.any():
+                    continue
+                tkv = tokens(Dv, groups, iv, hte)
+                hv = m(*tkv, want_tok=True)[1][:, tkv[2] == GROUPS["h"]][okc]
+                labc, recc = Dv["h_true"][iv][:, -Lc:][okc], Dv["h_pred"][iv][:, -Lc:][okc]
+                for j in range(3):
+                    c_[0, j] += (recc[:, j] == labc[:, j]).sum(); c_[1, j] += (m.hc[j](hv).argmax(-1) == labc[:, j]).sum()
+                n_ += len(labc)
+            c_ = (100 * c_ / max(n_, 1)).tolist()
+            print(f"  [corr] {name} seed {seed}: top-1 of the past-action labels on validation, recognizer -> corrected: action "
+                  f"{c_[0][0]:.1f} -> {c_[1][0]:.1f} | verb {c_[0][1]:.1f} -> {c_[1][1]:.1f} | object {c_[0][2]:.1f} -> {c_[1][2]:.1f}", flush=True)
     lg = predict(m, D["validation"], groups, hsrc=hte)
     VAL[name] = [F.log_softmax(o, -1).half() for o in lg]                 # kept for late fusion
     HO[name] = [F.log_softmax(o, -1).half() for o in predict(m, D["train"], groups, ho, hte)]
@@ -548,6 +627,10 @@ _yall = torch.cat([Q["train"]["y"], Q["validation"]["y"]])
 A2V = torch.zeros(SIZES[0], dtype=torch.long); A2O = torch.zeros(SIZES[0], dtype=torch.long)
 A2V[_yall[:, 0]], A2O[_yall[:, 0]] = _yall[:, 1], _yall[:, 2]
 A2V, A2O = A2V.to(dev), A2O.to(dev)                                            # action -> verb / object (structured reward)
+AMAP = torch.zeros(SIZES[0]); AMAP[_yall[:, 0]] = 1.0; AMAP = AMAP.to(dev)     # 1 = action id that occurs in the label lists
+TFP = [1.0]                    # +hAS rows: current probability that a past label is the TRUE one (training only)
+SUP = {}                       # (row, seed) -> (supervised weights, epoch), reused by that row's GRPO variants (row#reward)
+RLBASES = {r_.split("#")[0] for r_ in rows if "#" in r_}
 
 
 def logit_adjust(val_lp, ho_lp, y_ho, y_val):
@@ -595,13 +678,16 @@ def imagine_eval(tm, D, seed):
             os.makedirs(a.save_val, exist_ok=True)
             torch.save([x.cpu() for x in VAL[nm]], os.path.join(a.save_val, f"{nm}_seed{seed - a.seed0}.pt"))
 def _teacher_of(r_):
+    """teachers of a row: [] | [oracle] | [oracleH] | [oracleP] | [oracle, pastT] (_kdB = future teacher + true-past teacher)."""
     b = r_.split("@")[0].split("#")[0].split("+")[0]
+    if b.endswith("_kdB"):
+        return ["oracle", "pastT"]
     if not b.endswith(("_kd", "_kdH", "_kdP", "_kdF", "_kdPF", "_kdPA")):
-        return None
-    return "oracleH" if b.endswith("_kdH") else "oracleP" if b.endswith(("_kdF", "_kdPF")) else "oracle"
+        return []
+    return ["oracleH" if b.endswith("_kdH") else "oracleP" if b.endswith(("_kdF", "_kdPF")) else "oracle"]
 
 
-JOBS = rows + sorted({_teacher_of(r_) for r_ in rows} - {None})
+JOBS = rows + sorted({t for r_ in rows for t in _teacher_of(r_)})
 
 
 def eta(seed, done_names):
@@ -628,27 +714,28 @@ for seed in range(a.seed0, a.seed0 + a.seeds):
         isho = torch.tensor([sq in pick for sq in seqs], device=dev)
         ho, fi = perm[isho[perm]], perm[~isho[perm]]
         print(f"held-out by recording: {len(pick)} of {len(uniq)} videos, {len(ho)} segments", flush=True)
-    teachers = {}
+    teachers = {}; SUP.clear()
     for name in rows:
         base, layer = (name.split("@") + ["27"])[:2]
         base, _, rlv = base.partition("#")                  # fuse_kd#bal = fuse_kd + GRPO with the 'bal' reward
         D = gpu_data(int(layer))
-        b0 = base.split("+")[0]
-        if b0.endswith(("_kd", "_kdH", "_kdP", "_kdF", "_kdPF", "_kdPA")):
-            tk = "oracleH" if b0.endswith("_kdH") else "oracleP" if b0.endswith(("_kdF", "_kdPF")) else "oracle"
-            if tk not in teachers:
-                t_ = time.time()
-                r0, tm = train(tk, TEACH[tk][0], D, seed, fi, ho)
-                TIMES.setdefault(tk, time.time() - t_); done_names.append(tk)
-                res[tk].append(r0)
-                print(f"{tk:12s} seed {seed}: verb {r0['verb']:5.1f}  object {r0['noun']:5.1f}  action {r0['action']:4.1f}", flush=True)
-                for p in tm.parameters():
-                    p.requires_grad_(False)
-                teachers[tk] = (tm, TEACH[tk][1], "true:8")
-                if a.gen_fut and tk == "oracle":
-                    imagine_eval(tm, D, seed)
+        tks = _teacher_of(name)
+        if tks:
+            for tk in tks:
+                if tk not in teachers:
+                    t_ = time.time()
+                    r0, tm = train(tk, TEACH[tk][0], D, seed, fi, ho)
+                    TIMES.setdefault(tk, time.time() - t_); done_names.append(tk)
+                    res[tk].append(r0)
+                    print(f"{tk:12s} seed {seed}: verb {r0['verb']:5.1f}  object {r0['noun']:5.1f}  action {r0['action']:4.1f}", flush=True)
+                    for p in tm.parameters():
+                        p.requires_grad_(False)
+                    teachers[tk] = (tm, TEACH[tk][1], "true:8")
+                    if a.gen_fut and tk == "oracle":
+                        imagine_eval(tm, D, seed)
             t_ = time.time()
-            r, _ = train(name, base, D, seed, fi, ho, teacher=teachers[tk], rlv=rlv)
+            r, _ = train(name, base, D, seed, fi, ho, teacher=teachers[tks[0]], rlv=rlv,
+                         teacher2=teachers[tks[1]] if len(tks) > 1 else None)
         else:
             t_ = time.time()
             r, _ = train(name, base, D, seed, fi, ho, rlv=rlv)
