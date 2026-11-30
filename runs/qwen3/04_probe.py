@@ -204,7 +204,7 @@ def gpu_data(layer):
                 v = lab[H.clamp(min=0)]                                     # [n, K, 3]
                 out[s]["h_" + src] = torch.where(ok[..., None], v, pad).to(dev)
             out[s]["h_idx"] = H.to(dev)
-            if "seg" in R[s]:
+            if "seg" in R[s] and R[s]["seg"].shape[-1] == VD:         # TSM segment features (+hV rows): only with a TSM video bank
                 out[s]["seg"] = ((R[s]["seg"].float() - mt) / st).half().to(dev)
             g = torch.Generator().manual_seed(123 + (s == "validation"))
             for p in NOISE:      # replace p% of the history slots by a random TRAIN segment's (action, verb, object)
