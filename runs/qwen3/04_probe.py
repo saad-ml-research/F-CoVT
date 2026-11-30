@@ -84,6 +84,8 @@ Q = {s: load_q3(s) for s in ("train", "validation")}
 T = {s: torch.load(os.path.join(a.tsm, f"{s}.pt")) for s in ("train", "validation")}
 for s in Q:
     assert len(Q[s]["y"]) == len(T[s]["y"]) and torch.equal(Q[s]["y"], T[s]["y"]), f"{s}: VLM and TSM banks differ"
+VD = T["train"]["recent"].shape[-1]            # width of the video features in the bank given as the 2nd argument
+print(f"video bank {a.tsm}: {VD}-d", flush=True)
 LAYERS = Q["train"]["layers"]
 SIZES = [int(max(Q["train"]["y"][:, j].max(), Q["validation"]["y"][:, j].max())) + 1 for j in range(3)]
 print(f"train {len(Q['train']['y'])}  val {len(Q['validation']['y'])} | VLM layers {LAYERS} | classes {SIZES}", flush=True)
@@ -343,7 +345,7 @@ class Probe(nn.Module):
         super().__init__()
         d = a.d
         self.inq = nn.Sequential(nn.LayerNorm(4096), nn.Linear(4096, d))
-        self.int = nn.Sequential(nn.LayerNorm(2048), nn.Linear(2048, d))
+        self.int = nn.Sequential(nn.LayerNorm(VD), nn.Linear(VD, d))        # video tokens: TSM (2048-d) or V-JEPA 2 (1024-d)
         self.hemb = nn.ModuleList(nn.Embedding(n + 1, d) for n in SIZES)
         self.intx = nn.Sequential(nn.LayerNorm(4096), nn.Linear(4096, d))                # history as text (VLM language states)
         self.inth = nn.Sequential(nn.LayerNorm(4096), nn.Linear(4096, d))                # reasoning (thought) tokens
