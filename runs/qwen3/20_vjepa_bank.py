@@ -28,7 +28,7 @@ ap.add_argument("--limit_rec", type=int, default=0, help="smoke test: only the f
 a = ap.parse_args()
 PARTS = os.path.join(a.out, "parts"); TMP = os.path.join(a.out, "_tmp")
 os.makedirs(PARTS, exist_ok=True)
-STEP, NF, NPAST = 3.75, 16, 5                 # 8 fps grid on the 30-fps video; 16 frames = 2 s; 5 past clips = 10 s
+STEP, NF, NPAST = 3.75, 16, 5                 # 8 fps grid in 30-fps label frames (scaled to the file's frame rate in fetch); 16 frames = 2 s; 5 past clips = 10 s
 
 data = {s: json.load(open(os.path.join(a.vlm, f"{s}.json"))) for s in ("train", "validation")}
 by_rec = {}
@@ -37,6 +37,9 @@ for s, rows in data.items():
         by_rec.setdefault(q["seq"], []).append((s, i, int(q["recent"][3])))        # cut frame (30 fps)
 recs = sorted(by_rec)[: a.limit_rec or None]
 print(f"{sum(len(by_rec[r]) for r in recs)} segments in {len(recs)} recordings", flush=True)
+
+
+seen_fps = []
 
 
 def fetch(rec):
@@ -49,7 +52,10 @@ def fetch(rec):
     vr = decord.VideoReader(p, width=a.res, height=a.res, num_threads=4)
     j = [int(round(c / STEP)) for _, _, c in by_rec[rec]]
     g0, g1 = max(0, min(j) - NF * NPAST), max(j) + NF                              # grid range [g0, g1)
-    idx = [min(len(vr) - 1, int(round(g * STEP))) for g in range(g0, g1)]
+    sc = vr.get_avg_fps() / 30                                                     # labels count 30-fps frames; the files are 60 fps
+    if not seen_fps:
+        seen_fps.append(sc); print(f"video frame rate {vr.get_avg_fps():.2f} fps -> label frame x {sc:.2f}", flush=True)
+    idx = [min(len(vr) - 1, int(round(g * STEP * sc))) for g in range(g0, g1)]
     fr = np.concatenate([vr.get_batch(idx[k:k + 512]).asnumpy() for k in range(0, len(idx), 512)])
     del vr
     os.remove(p)
