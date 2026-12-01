@@ -45,6 +45,8 @@ ap.add_argument("--bs", type=int, default=128)
 ap.add_argument("--gamma", type=float, default=2.0)
 ap.add_argument("--lam_kd", type=float, default=2.0)
 ap.add_argument("--T", type=float, default=2.0)
+ap.add_argument("--fut_s", type=float, default=0, help="seconds of future the oracle teacher sees (0 = all the bank has; bank from 01_bank.py --fut_s)")
+ap.add_argument("--kd_future", type=float, default=0.5, help="*_kdB rows: share of the KD weight on the future teacher (rest on the true-past teacher)")
 ap.add_argument("--every", type=int, default=5)
 ap.add_argument("--tag", default="")
 ap.add_argument("--texts", default="", help='style=path,... from 12_text_styles.py: rows +hXP-<style> (steps), +hXL-<style> (final state)')
@@ -87,6 +89,9 @@ for s in Q:
 VD = T["train"]["recent"].shape[-1]            # width of the video features in the bank given as the 2nd argument
 print(f"video bank {a.tsm}: {VD}-d", flush=True)
 LAYERS = Q["train"]["layers"]
+NFUT = int(round(4 * a.fut_s)) if a.fut_s else T["train"]["fut"].shape[1]      # future windows of 0.25 s for the teacher
+assert NFUT <= T["train"]["fut"].shape[1], "the TSM bank holds less future than --fut_s"
+print(f"oracle teacher sees the next {NFUT / 4:.2f} s ({NFUT} windows); two-teacher rows: {a.kd_future:.2f} future / {1 - a.kd_future:.2f} past", flush=True)
 SIZES = [int(max(Q["train"]["y"][:, j].max(), Q["validation"]["y"][:, j].max())) + 1 for j in range(3)]
 print(f"train {len(Q['train']['y'])}  val {len(Q['validation']['y'])} | VLM layers {LAYERS} | classes {SIZES}", flush=True)
 
@@ -196,7 +201,7 @@ def gpu_data(layer):
                   "q_last": ((Q[s]["last"][:, li:li + 1].float() - ml) / sl).half().to(dev),
                   "t_hist": ((T[s]["hist"].float() - mt) / st).half().to(dev), "t_hist_m": T[s]["hist_mask"].to(dev),
                   "t_rec": ((T[s]["recent"].float() - mt) / st).half().to(dev),
-                  "t_fut": ((T[s]["fut"].float() - mt) / st).half().to(dev), "y": Q[s]["y"].to(dev)}
+                  "t_fut": ((T[s]["fut"][:, :NFUT].float() - mt) / st).half().to(dev), "y": Q[s]["y"].to(dev)}
         if R:
             H = R[s]["hist"]; ok = H >= 0
             pad = torch.tensor(SIZES)
@@ -575,7 +580,7 @@ def train(name, base, D, seed, fi, ho, teacher=None, rlv="", teacher2=None):
                 else:                                             # two privileged teachers, same total distillation weight
                     with torch.no_grad():
                         teacher2[0].eval(); t2 = teacher2[0](*tokens(D["train"], teacher2[1], b, teacher2[2]))
-                    loss = loss + a.lam_kd * 0.5 * (kd_loss(lg, t) + kd_loss(lg, t2))
+                    loss = loss + a.lam_kd * (a.kd_future * kd_loss(lg, t) + (1 - a.kd_future) * kd_loss(lg, t2))
             opt.zero_grad(); loss.backward(); opt.step(); sched.step()
         h = scores(predict(m, D["train"], groups, ho, hsel), D["train"]["y"][ho])
         sel = (h["verb"] + h["noun"] + h["action"]) / 3

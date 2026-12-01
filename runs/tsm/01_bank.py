@@ -22,12 +22,13 @@ ap = argparse.ArgumentParser()
 ap.add_argument("lmdb"); ap.add_argument("csvs"); ap.add_argument("out")
 ap.add_argument("--view", default="C10119_rgb")
 ap.add_argument("--limit", type=int, default=0, help="smoke test: only the first N recordings")
+ap.add_argument("--fut_s", type=int, default=2, help="seconds of future stored for the teacher (windows of 0.25 s)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 FPS = 30
 REC = np.linspace(-60, 0, 9).round().astype(int)                     # 8 windows over the last 2 s
 HIST = np.linspace(-1800, 0, 31).round().astype(int)                  # 30 windows of 2 s over the last 60 s
-FUT = np.linspace(1, 60, 9).round().astype(int)                       # 8 windows over the next 2 s
+FUT = np.linspace(1, 30 * a.fut_s, 4 * a.fut_s + 1).round().astype(int)  # 0.25-s windows over the next fut_s seconds (default 8 over 2 s)
 
 
 def rows_of(split):
@@ -54,7 +55,7 @@ for s, rows in segs.items():
 print({s: len(r) for s, r in segs.items()}, f"segments in {len(by_seq)} recordings", flush=True)
 
 store = {s: {"recent": np.zeros((len(r), 8, 2048), np.float16), "hist": np.zeros((len(r), 30, 2048), np.float16),
-             "hist_mask": np.zeros((len(r), 30), bool), "fut": np.zeros((len(r), 8, 2048), np.float16),
+             "hist_mask": np.zeros((len(r), 30), bool), "fut": np.zeros((len(r), 4 * a.fut_s, 2048), np.float16),
              "found": np.zeros(len(r), bool)} for s, r in segs.items()}
 
 
