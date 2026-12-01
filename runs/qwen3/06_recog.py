@@ -26,6 +26,8 @@ ap.add_argument("--view", default="C10119_rgb")
 ap.add_argument("--K", type=int, default=8)
 ap.add_argument("--epochs", type=int, default=15)
 ap.add_argument("--folds", type=int, default=5)
+ap.add_argument("--fold_by", default="rec", choices=["rec", "toy"], help="out-of-fold groups for the train predictions: recordings, or "
+                "whole toys (no recording of a toy in the fold's training set, like the unseen toys of validation)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 dev = "cuda"
@@ -151,7 +153,19 @@ def acc(p, y):
 
 
 seqs = sorted({r[0] for r in segs["train"]})
-fold_of = {q: i % a.folds for i, q in enumerate(seqs)}
+if a.fold_by == "toy":                                           # recording name = ..._<person>-<toy>_<person>_user_id_<date>_<time>
+    import re
+    toy_of = {}
+    for q in seqs:
+        mt = re.search(r"_\d+-([A-Za-z0-9]+)_\d+_user_id_", q)
+        assert mt, f"no toy id in recording name {q}"
+        toy_of[q] = mt.group(1)
+    toys = sorted(set(toy_of.values()))
+    fold_of = {q: toys.index(toy_of[q]) % a.folds for q in seqs}
+    vt = {re.search(r"_\d+-([A-Za-z0-9]+)_\d+_user_id_", r[0]).group(1) for r in segs["validation"]}
+    print(f"folds by toy: {len(toys)} train toys ({', '.join(toys[:6])}, ...); validation toys {len(vt)}, of which unseen in train {len(vt - set(toys))}", flush=True)
+else:
+    fold_of = {q: i % a.folds for i, q in enumerate(seqs)}
 fold = torch.tensor([fold_of[r[0]] for r in segs["train"]], device=dev)
 pred_tr = torch.zeros_like(Y["train"])
 prob_tr = torch.zeros(len(Y["train"]), sum(SIZES), dtype=torch.float16, device=dev)
