@@ -21,6 +21,7 @@ ap.add_argument("--model", default="Qwen/Qwen3-VL-8B-Instruct")
 ap.add_argument("--layers", default="27")
 ap.add_argument("--grid", type=int, default=2)
 ap.add_argument("--limit", type=int, default=0)
+ap.add_argument("--recent_dir", default="frames", help="folder under <vlm> for the 4 recent frames (21_crop_frames.py: frames_crop)")
 ap.add_argument("--bs", type=int, default=8)
 ap.add_argument("--chunk", type=int, default=2048)
 a = ap.parse_args()
@@ -34,7 +35,7 @@ model = Qwen3VLForConditionalGeneration.from_pretrained(a.model, dtype=torch.bfl
                                                         device_map="cuda").eval()
 IMG = model.config.image_token_id
 MERGE = model.config.vision_config.spatial_merge_size
-img = lambda q, f: Image.open(os.path.join(a.vlm, "frames", q["seq"], f"{f:06d}.jpg")).convert("RGB")   # noqa: E731
+img = lambda q, f, d="frames": Image.open(os.path.join(a.vlm, d, q["seq"], f"{f:06d}.jpg")).convert("RGB")   # noqa: E731
 
 
 def message(q):
@@ -43,7 +44,7 @@ def message(q):
         content.append({"type": "text", "text": "Earlier frames from the last minute, oldest first:"})
         content += [{"type": "image", "image": img(q, f)} for f in q["hist"]]
     content.append({"type": "text", "text": "The last 2 seconds, oldest first:"})
-    content += [{"type": "image", "image": img(q, f)} for f in q["recent"]]
+    content += [{"type": "image", "image": img(q, f, a.recent_dir)} for f in q["recent"]]
     content.append({"type": "text", "text": "The person is assembling or disassembling a toy vehicle. What will they do next?"})
     return [{"role": "user", "content": content}]
 
@@ -91,8 +92,8 @@ for split in ("train", "validation"):
                     x = F.adaptive_avg_pool2d(x, G).reshape(len(LAYERS), 4096, G * G).permute(2, 0, 1)
                     Fr[s + b, slot] = x.cpu().half()
                     M[s + b, slot] = True
-                    if first:
-                        print(f"token map per frame: {h} x {w} -> pooled to {G} x {G}", flush=True); first = False
+                    if first and slot == 11:
+                        print(f"token map per recent frame: {h} x {w} -> pooled to {G} x {G}; prompt length {H.shape[1]} tokens", flush=True); first = False
                 L[s + b] = H[b, -1].cpu()
             assert im == len(thw)
             seen += len(batch)
