@@ -38,15 +38,15 @@ capped() {                                  # capped <job> <dir> <cap GB>: run t
   echo "$job: exit $rc, $(du -sh "$dir" 2>/dev/null | cut -f1) in $dir" >> "$LOG/status.txt"
 }
 
-ek_feats() {                                # EPIC-KITCHENS-100: annotations + RULSTM features (lmdb)
-  local d=$ROOT/ek100; mkdir -p "$d/rulstm_data"; cd "$d"
+ek_feats() {                                # EPIC-KITCHENS-100: annotations + RULSTM per-frame features (lmdb; rgb 83 GB, flow 83 GB, obj 42 GB)
+  local d=$ROOT/ek100 B=https://iplab.dmi.unict.it/sharing/rulstm/features/ek100; mkdir -p "$d/rulstm_data"; cd "$d"
   [ -d annotations ] || git clone -q https://github.com/epic-kitchens/epic-kitchens-100-annotations annotations
   [ -d rulstm ] || git clone -q https://github.com/antoninofurnari/rulstm rulstm
-  say "annotations: $(ls annotations | tr '\n' ' ')"
-  say "RULSTM download script:"; cat rulstm/RULSTM/scripts/download_data_ek100_full.sh
-  cd rulstm_data; say "running it in $PWD"
-  bash ../rulstm/RULSTM/scripts/download_data_ek100_full.sh; say "script exit $?"
-  say "RULSTM features: $(du -sh . | cut -f1)"; find . -maxdepth 3 | head -50
+  say "annotations: $(ls annotations | tr '\n' ' ')"; say "RULSTM csv files: $(ls rulstm/RULSTM/data/ek100 2>/dev/null | tr '\n' ' ')"
+  for m in ${FEATS:-rgb}; do                # FEATS="rgb obj flow" for more
+    if fetch "$B/${m}_full/data.mdb" "$d/rulstm_data/$m"; then say "ok $m"; else say "FAILED $m"; fi
+  done
+  say "RULSTM features: $(du -sh rulstm_data | cut -f1)"; ls -la rulstm_data/*
 }
 meccano() {                                 # MECCANO: videos + annotations (RGB frame and depth frame archives are NOT downloaded)
   local d=$ROOT/meccano B=https://iplab.dmi.unict.it/sharing/MECCANO; mkdir -p "$d"; cd "$d"
@@ -77,7 +77,7 @@ ekvid() {                                   # EPIC-KITCHENS-100 videos (official
 [ -n "$JOBS_OVERRIDE" ] && source "$JOBS_OVERRIDE"            # (tests only)
 if [ "$1" = __job ]; then "$2"; exit $?; fi
 
-: > "$LOG/status.txt"
+echo "-- run $(date -u +%F_%H:%M) lanes: ${LANES:-all}" >> "$LOG/status.txt"
 say "start; caps (GB): EPIC features $CAP_RULSTM, MECCANO $CAP_MECCANO, IKEA $CAP_IKEA, EPIC videos $CAP_EKVID"
 LANES=${LANES:-"ek_feats meccano ikea ekvid"}                  # e.g. LANES="meccano ikea" to run only those
 on() { case " $LANES " in *" $1 "*) return 0;; esac; return 1; }
