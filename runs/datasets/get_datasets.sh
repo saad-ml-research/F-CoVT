@@ -79,10 +79,12 @@ if [ "$1" = __job ]; then "$2"; exit $?; fi
 
 : > "$LOG/status.txt"
 say "start; caps (GB): EPIC features $CAP_RULSTM, MECCANO $CAP_MECCANO, IKEA $CAP_IKEA, EPIC videos $CAP_EKVID"
-( capped ek_feats "$ROOT/ek100/rulstm_data" "$CAP_RULSTM"; capped meccano "$ROOT/meccano" "$CAP_MECCANO" ) &
-capped ikea  "$ROOT/ikea_asm" "$CAP_IKEA" &
-capped ekvid "$ROOT/ek100/EPIC-KITCHENS" "$CAP_EKVID" &
+LANES=${LANES:-"ek_feats meccano ikea ekvid"}                  # e.g. LANES="meccano ikea" to run only those
+on() { case " $LANES " in *" $1 "*) return 0;; esac; return 1; }
+( on ek_feats && capped ek_feats "$ROOT/ek100/rulstm_data" "$CAP_RULSTM"; on meccano && capped meccano "$ROOT/meccano" "$CAP_MECCANO" ) &
+on ikea  && capped ikea  "$ROOT/ikea_asm" "$CAP_IKEA" &
+on ekvid && capped ekvid "$ROOT/ek100/EPIC-KITCHENS" "$CAP_EKVID" &
 wait
 { echo "== status"; cat "$LOG/status.txt"; echo "== sizes"; du -sh "$ROOT"/ek100/* "$ROOT"/meccano "$ROOT"/ikea_asm 2>/dev/null
-  echo "== problems"; grep -H "FAILED\|STOPPED\|rror" "$LOG"/ek_feats.log "$LOG"/meccano.log "$LOG"/ikea.log "$LOG"/ekvid.log | cut -c1-300 | tail -40; } > "$LOG/summary.txt"
+  echo "== problems"; grep -H "FAILED\|STOPPED\|rror" "$LOG"/*.log 2>/dev/null | cut -c1-300 | tail -40; } > "$LOG/summary.txt"
 say "ALL DONE"; cat "$LOG/summary.txt"

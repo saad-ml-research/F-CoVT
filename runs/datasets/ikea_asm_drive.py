@@ -8,8 +8,15 @@ import gdown
 URL = "https://drive.google.com/drive/folders/1xkDp--QuUVxgl4oJjhCDb2FWNZTkYANq"
 SKIP = re.compile(r"depth|point|pcd|normal|\.ply", re.I)
 out = sys.argv[1]
+import inspect
+print("gdown", getattr(gdown, "__version__", "?"))
+sig = inspect.signature(gdown.download_folder).parameters
+kw = {k: v for k, v in dict(url=URL, output=out, quiet=True, use_cookies=False, skip_download=True, remaining_ok=True).items() if k in sig}
+if "skip_download" not in sig:
+    print("this gdown cannot list a folder without downloading it; update gdown"); sys.exit(3)
+DKW = {"resume": True} if "resume" in inspect.signature(gdown.download).parameters else {}
 try:
-    files = gdown.download_folder(url=URL, output=out, skip_download=True, quiet=True, use_cookies=False, remaining_ok=True)
+    files = gdown.download_folder(**kw)
 except Exception as e:
     print("could not list the Drive folder:", repr(e)); sys.exit(2)
 print(f"{len(files)} files in the Drive folder:")
@@ -30,7 +37,7 @@ for f in sorted(files, key=rank):
     os.makedirs(os.path.dirname(f.local_path) or ".", exist_ok=True)
     for attempt in range(3):
         try:
-            if gdown.download(id=f.id, output=f.local_path, quiet=True, resume=True):
+            if gdown.download(id=f.id, output=f.local_path, quiet=True, **DKW):
                 print("ok", f.path, f"{os.path.getsize(f.local_path) / 1e9:.2f} GB", flush=True); ok += 1; break
         except Exception as e:
             print("error", f.path, repr(e)[:300], flush=True)
