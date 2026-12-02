@@ -23,6 +23,9 @@ ap.add_argument("lmdb"); ap.add_argument("csvs"); ap.add_argument("out")
 ap.add_argument("--view", default="C10119_rgb")
 ap.add_argument("--limit", type=int, default=0, help="smoke test: only the first N recordings")
 ap.add_argument("--fut_s", type=int, default=2, help="seconds of future stored for the teacher (windows of 0.25 s)")
+ap.add_argument("--drop_missing", action="store_true", help="keep only segments that have features (head-mounted views: not every "
+                "recording has them); the kept row numbers are saved as 'orig_idx'")
+ap.add_argument("--subset_from", default="", help="another bank made with --drop_missing: keep exactly its segments (matched comparison)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 FPS = 30
@@ -36,7 +39,7 @@ def rows_of(split):
     if split == "train":
         with open(os.path.join(a.csvs, "train.csv")) as f:
             for r in csv.DictReader(f):
-                if r["video"].endswith(f"/{a.view}.mp4"):
+                if r["video"].split("/")[-1][:-4] in VIEWS:
                     out.append((r["video"].split("/")[0], int(r["start_frame"]), int(r["end_frame"]),
                                 int(r["action_id"]), int(r["verb_id"]), int(r["noun_id"])))
     else:
@@ -47,6 +50,7 @@ def rows_of(split):
     return out
 
 
+VIEWS = a.view.split(",")
 segs = {s: rows_of(s) for s in ("train", "validation")}
 by_seq = collections.defaultdict(list)
 for s, rows in segs.items():
@@ -84,9 +88,11 @@ def process(seq, frames):
         st["found"][i] = True
 
 
-env = lmdb.open(a.lmdb, readonly=True, lock=False, readahead=True)
-t0, done, cur, frames = time.time(), 0, None, {}
-with env.begin() as txn:
+t0, done = time.time(), 0
+for path in a.lmdb.split(","):
+  env = lmdb.open(path, readonly=True, lock=False, readahead=True)
+  cur, frames = None, {}
+  with env.begin() as txn:
     for key, val in txn.cursor():
         k = key.decode()
         seq = k.split("/")[0]
@@ -105,13 +111,18 @@ with env.begin() as txn:
 
 for s, rows in segs.items():
     st = store[s]
-    keep = st["found"] if a.limit else np.ones(len(rows), bool)
+    keep = st["found"] if (a.limit or a.drop_missing) else np.ones(len(rows), bool)
+    if a.subset_from:                                              # the same segments as another bank (matched by recording + frames)
+        o = torch.load(os.path.join(a.subset_from, f"{s}.pt"))
+        want = set(zip(o["seq"], o["start"].tolist()))
+        keep = np.array([(r[0], r[1]) in want for r in rows]) & st["found"]
     missing = int((~st["found"]).sum())
     y = np.array([[r[3], r[4], r[5]] for r in rows])
     torch.save({"recent": torch.from_numpy(st["recent"][keep]), "hist": torch.from_numpy(st["hist"][keep]),
                 "hist_mask": torch.from_numpy(st["hist_mask"][keep]), "fut": torch.from_numpy(st["fut"][keep]),
                 "y": torch.from_numpy(y[keep]), "seq": [r[0] for r, k in zip(rows, keep) if k],
                 "start": torch.tensor([r[1] for r, k in zip(rows, keep) if k]),
+                "orig_idx": torch.from_numpy(np.nonzero(keep)[0]),
                 "windows": {"recent_s": 0.25, "hist_s": 2.0, "fut_s": 0.25}},
                os.path.join(a.out, f"{s}.pt"))
     print(f"saved {s}: {int(keep.sum())} segments ({missing} without features"
