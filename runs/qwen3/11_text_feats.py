@@ -20,11 +20,15 @@ ap.add_argument("--layer", type=int, default=27)
 ap.add_argument("--K", type=int, default=8)
 ap.add_argument("--bs", type=int, default=64)
 ap.add_argument("--limit", type=int, default=0)
+ap.add_argument("--names", default="", help="json {class id: name} to use instead of the Assembly101 CSVs (other datasets; pass any text as <csvs>)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 
 name = {}                                                      # action id -> "verb object"
-for fn, ids in (("train.csv", ("action_id", "verb_cls", "noun_cls")), ("validation_challenge.csv", ("action", "verb_cls", "noun_cls"))):
+if a.names:
+    import json
+    name = {int(k): v for k, v in json.load(open(a.names)).items()}
+for fn, ids in (() if a.names else  (("train.csv", ("action_id", "verb_cls", "noun_cls")), ("validation_challenge.csv", ("action", "verb_cls", "noun_cls")))):
     with open(os.path.join(a.csvs, fn)) as f:
         for r in csv.DictReader(f):
             name[int(r[ids[0]])] = f"{r[ids[1]].strip()} {r[ids[2]].strip()}".replace("_", " ")
