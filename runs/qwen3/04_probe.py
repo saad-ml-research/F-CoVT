@@ -82,8 +82,13 @@ def load_q3(split):
             "last": torch.cat([c["last"] for c in ch]), "y": torch.cat([c["y"] for c in ch]), "layers": ch[0]["layers"]}
 
 
-Q = {s: load_q3(s) for s in ("train", "validation")}
 T = {s: torch.load(os.path.join(a.tsm, f"{s}.pt")) for s in ("train", "validation")}
+NOVLM = a.q3 == "none"                          # first argument "none": video-bank rows only (tsm_*, oracle), no VLM features needed
+if NOVLM:
+    Q = {s: {"y": T[s]["y"].long(), "layers": [27]} for s in T}
+    a.q3 = a.tsm                                # the result json goes next to the video bank
+else:
+    Q = {s: load_q3(s) for s in ("train", "validation")}
 for s in Q:
     assert len(Q[s]["y"]) == len(T[s]["y"]) and torch.equal(Q[s]["y"], T[s]["y"]), f"{s}: VLM and TSM banks differ"
 VD = T["train"]["recent"].shape[-1]            # width of the video features in the bank given as the 2nd argument
@@ -191,14 +196,20 @@ def gpu_data(layer):
     li = LAYERS.index(layer)
     out = {}
     pick = lambda fr: fr[:, :, :, li] if fr.dim() == 5 else fr[:, :, li][:, :, None]   # [n, 12, cells, D]  # noqa: E731
-    mq, sq = stats(pick(Q["train"]["frames"])[:, 8:]); ml, sl = stats(Q["train"]["last"][:, li:li + 1])
+    if not NOVLM:
+        mq, sq = stats(pick(Q["train"]["frames"])[:, 8:]); ml, sl = stats(Q["train"]["last"][:, li:li + 1])
     mt, st = stats(T["train"]["recent"])
     for s in ("train", "validation"):
-        fr = ((pick(Q[s]["frames"]).float() - mq) / sq).half()
-        n, _, c, d = fr.shape                                            # c = grid cells per frame (1 = mean)
-        out[s] = {"q_hist": fr[:, :8].reshape(n, 8 * c, d).to(dev), "q_rec": fr[:, 8:].reshape(n, 4 * c, d).to(dev),
+        if NOVLM:                                                        # placeholders, never read by the video-bank rows
+            n = len(Q[s]["y"]); z = torch.zeros(n, 1, 4096, dtype=torch.half, device=dev)
+            qd = {"q_hist": z, "q_rec": z, "q_hist_m": torch.ones(n, 1, dtype=torch.bool, device=dev), "q_last": z}
+        else:
+            fr = ((pick(Q[s]["frames"]).float() - mq) / sq).half()
+            n, _, c, d = fr.shape                                        # c = grid cells per frame (1 = mean)
+            qd = {"q_hist": fr[:, :8].reshape(n, 8 * c, d).to(dev), "q_rec": fr[:, 8:].reshape(n, 4 * c, d).to(dev),
                   "q_hist_m": Q[s]["mask"][:, :8].repeat_interleave(c, 1).to(dev),
-                  "q_last": ((Q[s]["last"][:, li:li + 1].float() - ml) / sl).half().to(dev),
+                  "q_last": ((Q[s]["last"][:, li:li + 1].float() - ml) / sl).half().to(dev)}
+        out[s] = {**qd,
                   "t_hist": ((T[s]["hist"].float() - mt) / st).half().to(dev), "t_hist_m": T[s]["hist_mask"].to(dev),
                   "t_rec": ((T[s]["recent"].float() - mt) / st).half().to(dev),
                   "t_fut": ((T[s]["fut"][:, :NFUT].float() - mt) / st).half().to(dev), "y": Q[s]["y"].to(dev)}
