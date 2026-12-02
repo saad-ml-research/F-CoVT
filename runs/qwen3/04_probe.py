@@ -96,7 +96,8 @@ print(f"video bank {a.tsm}: {VD}-d", flush=True)
 LAYERS = Q["train"]["layers"]
 NFUT = int(round(4 * a.fut_s)) if a.fut_s else T["train"]["fut"].shape[1]      # future windows of 0.25 s for the teacher
 assert NFUT <= T["train"]["fut"].shape[1], "the TSM bank holds less future than --fut_s"
-print(f"oracle teacher sees the next {NFUT / 4:.2f} s ({NFUT} windows); two-teacher rows: {a.kd_future:.2f} future / {1 - a.kd_future:.2f} past", flush=True)
+_ws = T["train"].get("windows", {}).get("fut_s", 0.25)
+print(f"oracle teacher sees the next {NFUT} future windows (each starts {_ws:.2f} s after the previous one); two-teacher rows: {a.kd_future:.2f} future / {1 - a.kd_future:.2f} past", flush=True)
 SIZES = [int(max(Q["train"]["y"][:, j].max(), Q["validation"]["y"][:, j].max())) + 1 for j in range(3)]
 print(f"train {len(Q['train']['y'])}  val {len(Q['validation']['y'])} | VLM layers {LAYERS} | classes {SIZES}", flush=True)
 
@@ -438,7 +439,7 @@ def kd_loss(s, t):
 
 
 def cm_recall(lg, y):
-    hit = (lg.topk(5, -1).indices == y[:, None]).any(-1)
+    hit = (lg.topk(min(5, lg.shape[-1]), -1).indices == y[:, None]).any(-1)
     per = collections.defaultdict(list)
     for c, h in zip(y.tolist(), hit.tolist()):
         per[c].append(h)
@@ -449,7 +450,7 @@ def scores(lg, y):
     """class-mean top-5 recall (official metric) + plain top-1 / top-5 accuracy, for action / verb / noun."""
     r = {"action": cm_recall(lg[0], y[:, 0]), "verb": cm_recall(lg[1], y[:, 1]), "noun": cm_recall(lg[2], y[:, 2])}
     for j, k in enumerate(("action", "verb", "noun")):
-        top = lg[j].topk(5, -1).indices
+        top = lg[j].topk(min(5, lg[j].shape[-1]), -1).indices
         r[f"{k}_top1"] = 100 * (top[:, 0] == y[:, j]).float().mean().item()
         r[f"{k}_top5"] = 100 * (top == y[:, j, None]).any(-1).float().mean().item()
     return r
