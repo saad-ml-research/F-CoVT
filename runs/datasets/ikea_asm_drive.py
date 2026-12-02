@@ -7,6 +7,7 @@ import gdown
 
 URL = "https://drive.google.com/drive/folders/1xkDp--QuUVxgl4oJjhCDb2FWNZTkYANq"
 SKIP = re.compile(r"depth|point|pcd|normal|\.ply", re.I)
+ONLY = re.compile(os.environ.get("IKEA_ONLY", "action_annotations|RGB_top|utility_files|camera_params"), re.I)   # what the AAG protocol needs
 out = sys.argv[1]
 import inspect
 print("gdown", getattr(gdown, "__version__", "?"))
@@ -30,8 +31,8 @@ def rank(f):
 
 ok = bad = 0
 for f in sorted(files, key=rank):
-    if SKIP.search(f.path):
-        print("skipped (depth / point cloud):", f.path); continue
+    if SKIP.search(f.path) or not ONLY.search(f.path):
+        print("skipped:", f.path); continue
     if os.path.exists(f.local_path) and os.path.getsize(f.local_path) > 0:
         ok += 1; continue
     os.makedirs(os.path.dirname(f.local_path) or ".", exist_ok=True)
