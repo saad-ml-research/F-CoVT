@@ -8,7 +8,8 @@ until grep -q "ALL DONE" $O/token_sweep.log 2>/dev/null || ! pgrep -f token_swee
 size() {   # size <tag> <blocks> <d> <seed0>
   echo "=== SIZE $1: $2 layers, width $3, seeds from $4 ($(date -u +%H:%M) UTC)"
   python runs/qwen3/04_probe.py none $O/tsm_bank --rows "tsm_t10_kd,tsm_t10_kd+hS" --seeds 5 --seed0 $4 --la "" --blocks $2 --d $3 \
-      --recog $O/recog256v/recog.pt --tag size_$1 | grep "^oracle  \|^tsm_t10" | grep -v " seed [0-9]" || echo "SIZE FAILED: $1"
+      --recog $O/recog256v/recog.pt --tag size_$1 > $O/size_$1.log 2>&1
+  grep "^oracle  \|^tsm_t10" $O/size_$1.log | grep -v " seed [0-9]" || { echo "SIZE FAILED: $1"; tail -5 $O/size_$1.log; }
 }
 size b4_d768_s10 4 768 10
 size b4_d1024    4 1024 0
