@@ -31,6 +31,9 @@ ap.add_argument("--arch", default="flat", choices=["flat", "unet"], help="flat: 
                 "(win -> win/2 -> win/4 and back up with skip connections), read out from every level")
 ap.add_argument("--d", type=int, default=512)
 ap.add_argument("--layers", type=int, default=1, help="flat: number of blocks; unet: blocks per encoder level")
+ap.add_argument("--ctx", type=int, default=0, help="sequence-aware recognizer: each segment also sees the --ctx segments of the same "
+                "recording that ended before it (0 = each segment alone, as before)")
+ap.add_argument("--ctx_layers", type=int, default=2, help="blocks of the transformer over the sequence of segments")
 ap.add_argument("--cache", default="", help="file for the segment features of this --win (built once, reused by later runs)")
 ap.add_argument("--fold_by", default="rec", choices=["rec", "toy"], help="out-of-fold groups for the train predictions: recordings, or "
                 "whole toys (no recording of a toy in the fold's training set, like the unseen toys of validation)")
@@ -109,6 +112,37 @@ Y = {s: torch.tensor([r[3:6] for r in segs[s]]).to(dev) for s in segs}
 mu = Xg["train"][:4000].float().mean((0, 1)); sd = Xg["train"][:4000].float().std((0, 1)) + 1e-3
 
 
+
+
+def contexts(rows):
+    """[n, ctx+1] segment indices: the ctx segments of the same recording that ENDED before this one (oldest first,
+    right-aligned, -1 = none), then the segment itself in the last column. Ordered by end frame, so everything a
+    past action's label is read from has ended before that action ends, hence before any later anticipation cut."""
+    C = torch.full((len(rows), a.ctx + 1), -1, dtype=torch.long)
+    per = collections.defaultdict(list)
+    for i, r in enumerate(rows):
+        per[r[0]].append(i)
+    for ids in per.values():
+        ids = sorted(ids, key=lambda i: (rows[i][2], rows[i][1]))
+        for k, i in enumerate(ids):
+            past = ids[max(0, k - a.ctx):k]
+            C[i, a.ctx - len(past):a.ctx] = torch.tensor(past, dtype=torch.long)
+            C[i, a.ctx] = i
+    return C.to(dev)
+
+
+CTX = {s: contexts(segs[s]) for s in segs} if a.ctx else None
+
+
+def inputs(s, idx):
+    """what the recognizer gets for segments idx of split s: their windows, or (ctx > 0) the windows of the
+    preceding segments too, with a mask for the missing ones."""
+    if not a.ctx:
+        return (Xg[s][idx],)
+    c = CTX[s][idx]
+    return Xg[s][c.clamp(min=0)], c < 0
+
+
 # ------------------------------------------------------------------ 2. recognizer
 def _enc(d, n):
     return nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 8, 4 * d, 0.1, batch_first=True, norm_first=True, activation="gelu"), n)
@@ -131,6 +165,9 @@ class Rec(nn.Module):
             self.f2, self.f1 = nn.Linear(2 * d, d), nn.Linear(2 * d, d)
             self.d2, self.d1 = _enc(d, 1), _enc(d, 1); k = 3
         self.norm = nn.LayerNorm(k * d); self.drop = nn.Dropout(0.2)
+        if a.ctx:                                                    # a second transformer over the sequence of segments
+            self.cin = nn.Linear(k * d, d); self.cpos = nn.Parameter(torch.zeros(1, a.ctx + 1, d))
+            self.cblock = _enc(d, a.ctx_layers); self.cnorm = nn.LayerNorm(d); k = 1
         self.outs = nn.ModuleList(nn.Linear(k * d, n) for n in SIZES)
 
     def levels(self, x):
@@ -145,8 +182,14 @@ class Rec(nn.Module):
         u1 = self.d1(self.f1(torch.cat([u2.repeat_interleave(2, 1), s1], -1)))
         return [m, u2, u1]
 
-    def forward(self, x):
-        h = self.norm(torch.cat([l.mean(1) for l in self.levels(x)], -1))
+    def forward(self, x, pad=None):
+        if a.ctx:                                                    # x [B, ctx+1, W, 2048], pad [B, ctx+1] (True = no segment)
+            B, S = x.shape[:2]
+            v = self.norm(torch.cat([l.mean(1) for l in self.levels(x.flatten(0, 1))], -1)).view(B, S, -1)
+            h = self.cblock(self.cin(v) + self.cpos, src_key_padding_mask=pad)
+            h = self.cnorm(h[:, -1])                                 # read out at the segment itself (last position)
+        else:
+            h = self.norm(torch.cat([l.mean(1) for l in self.levels(x)], -1))
         return [o(self.drop(h)) for o in self.outs]
 
 
@@ -161,28 +204,31 @@ def fit(idx, seed=0):
         perm = idx[torch.randperm(len(idx), device=dev)]
         for s in range(0, len(perm), 256):
             b = perm[s:s + 256]
-            lg = m(Xg["train"][b])
+            lg = m(*inputs("train", b))
             loss = sum(F.cross_entropy(lg[j].float(), Y["train"][b, j], label_smoothing=0.1) for j in range(3))
             opt.zero_grad(); loss.backward(); opt.step(); sched.step()
     return m
 
 
+BS = 1024 if not a.ctx else 128
+
+
 @torch.no_grad()
-def predict(m, x):
+def predict(m, split, idx):
     m.eval()
     out = [[], [], []]
-    for s in range(0, len(x), 1024):
-        for j, o in enumerate(m(x[s:s + 1024])):
+    for s in range(0, len(idx), BS):
+        for j, o in enumerate(m(*inputs(split, idx[s:s + BS]))):
             out[j].append(o.argmax(-1))
     return torch.stack([torch.cat(o) for o in out], 1)
 
 
 @torch.no_grad()
-def probs(m, x):
+def probs(m, split, idx):
     m.eval()
     out = []
-    for s in range(0, len(x), 1024):
-        out.append(torch.cat([o.float().softmax(-1) for o in m(x[s:s + 1024])], -1).half())
+    for s in range(0, len(idx), BS):
+        out.append(torch.cat([o.float().softmax(-1) for o in m(*inputs(split, idx[s:s + BS]))], -1).half())
     return torch.cat(out)
 
 
@@ -210,12 +256,13 @@ prob_tr = torch.zeros(len(Y["train"]), sum(SIZES), dtype=torch.float16, device=d
 for k in range(a.folds):
     m = fit((fold != k).nonzero().flatten(), seed=k)
     te = (fold == k).nonzero().flatten()
-    pred_tr[te] = predict(m, Xg["train"][te]); prob_tr[te] = probs(m, Xg["train"][te])
+    pred_tr[te] = predict(m, "train", te); prob_tr[te] = probs(m, "train", te)
     print(f"fold {k + 1}/{a.folds}: top-1 {acc(pred_tr[te], Y['train'][te])} | {(time.time() - t0) / 60:.1f} min", flush=True)
 m = fit(torch.arange(len(Y["train"]), device=dev), seed=99)
-pred_va = predict(m, Xg["validation"]); prob_va = probs(m, Xg["validation"])
+va = torch.arange(len(Y["validation"]), device=dev)
+pred_va = predict(m, "validation", va); prob_va = probs(m, "validation", va)
 ACC = {"train_out_of_fold": acc(pred_tr, Y["train"]), "validation": acc(pred_va, Y["validation"])}
-print(f"recognizer ({a.arch}, {a.layers} layers, width {a.d}, {W} windows, {sum(p.numel() for p in m.parameters()) / 1e6:.1f}M parameters) "
+print(f"recognizer ({a.arch}, {a.layers} layers, width {a.d}, {W} windows, {"each segment alone" if not a.ctx else f"sees the {a.ctx} segments before it ({a.ctx_layers} sequence layers)"}, {sum(p.numel() for p in m.parameters()) / 1e6:.1f}M parameters) "
       f"top-1 accuracy: {ACC}", flush=True)
 
 
