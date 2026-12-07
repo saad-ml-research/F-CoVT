@@ -26,6 +26,12 @@ ap.add_argument("--view", default="C10119_rgb")
 ap.add_argument("--K", type=int, default=8)
 ap.add_argument("--epochs", type=int, default=15)
 ap.add_argument("--folds", type=int, default=5)
+ap.add_argument("--win", type=int, default=8, help="time windows per segment (8 = default; 32 for the U-Net: about one per frame for short actions)")
+ap.add_argument("--arch", default="flat", choices=["flat", "unet"], help="flat: transformer over the windows; unet: multi-scale "
+                "(win -> win/2 -> win/4 and back up with skip connections), read out from every level")
+ap.add_argument("--d", type=int, default=512)
+ap.add_argument("--layers", type=int, default=1, help="flat: number of blocks; unet: blocks per encoder level")
+ap.add_argument("--cache", default="", help="file for the segment features of this --win (built once, reused by later runs)")
 ap.add_argument("--fold_by", default="rec", choices=["rec", "toy"], help="out-of-fold groups for the train predictions: recordings, or "
                 "whole toys (no recording of a toy in the fold's training set, like the unseen toys of validation)")
 a = ap.parse_args()
@@ -58,7 +64,8 @@ SIZES = [max(r[j] for rows in segs.values() for r in rows) + 1 for j in (3, 4, 5
 print({s: len(r) for s, r in segs.items()}, f"segments in {len(by_seq)} recordings | classes {SIZES}", flush=True)
 
 # ------------------------------------------------------------------ 1. segment features
-X = {s: np.zeros((len(r), 8, 2048), np.float16) for s, r in segs.items()}
+W = a.win
+X = {s: np.zeros((len(r), W, 2048), np.float16) for s, r in segs.items()}
 
 
 def process(seq, frames):
@@ -68,47 +75,78 @@ def process(seq, frames):
         Fm[k] = v
     for s, i in by_seq[seq]:
         _, st, en = segs[s][i][:3]
-        edges = np.linspace(st, max(en, st + 1), 9).round().astype(int)
-        for j in range(8):
+        edges = np.linspace(st, max(en, st + 1), W + 1).round().astype(int)
+        for j in range(W):
             lo, hi = max(0, min(n - 1, edges[j])), max(0, min(n - 1, edges[j + 1]))
             X[s][i, j] = Fm[lo:max(lo, hi) + 1].max(0)
 
 
 t0 = time.time()
-env = lmdb.open(a.lmdb, readonly=True, lock=False, readahead=True)
-cur, frames, done = None, {}, 0
-with env.begin() as txn:
-    for key, val in txn.cursor():
-        k = key.decode(); seq = k.split("/")[0]
-        if seq != cur:
-            if cur in by_seq:
-                process(cur, frames); done += 1
-                if done % 50 == 0:
-                    print(f"features: {done}/{len(by_seq)} recordings | {(time.time() - t0) / 60:.1f} min", flush=True)
-            cur, frames = seq, {}
-        if seq in by_seq:
-            frames[int(k.rsplit("_", 1)[1].split(".")[0]) - 1] = np.frombuffer(val, np.float32)
-    if cur in by_seq:
-        process(cur, frames)
-print(f"segment features done in {(time.time() - t0) / 60:.1f} min", flush=True)
+if a.cache and os.path.exists(a.cache):
+    Z = np.load(a.cache); X = {s: Z[s] for s in segs}; print('segment features loaded from', a.cache, flush=True)
+else:
+    env = lmdb.open(a.lmdb, readonly=True, lock=False, readahead=True)
+    cur, frames, done = None, {}, 0
+    with env.begin() as txn:
+        for key, val in txn.cursor():
+            k = key.decode(); seq = k.split("/")[0]
+            if seq != cur:
+                if cur in by_seq:
+                    process(cur, frames); done += 1
+                    if done % 50 == 0:
+                        print(f"features: {done}/{len(by_seq)} recordings | {(time.time() - t0) / 60:.1f} min", flush=True)
+                cur, frames = seq, {}
+            if seq in by_seq:
+                frames[int(k.rsplit("_", 1)[1].split(".")[0]) - 1] = np.frombuffer(val, np.float32)
+        if cur in by_seq:
+            process(cur, frames)
+    print(f"segment features done in {(time.time() - t0) / 60:.1f} min", flush=True)
 
+    if a.cache:
+        np.savez(a.cache, **X)
 Xg = {s: torch.from_numpy(X[s]).to(dev) for s in X}
 Y = {s: torch.tensor([r[3:6] for r in segs[s]]).to(dev) for s in segs}
 mu = Xg["train"][:4000].float().mean((0, 1)); sd = Xg["train"][:4000].float().std((0, 1)) + 1e-3
 
 
 # ------------------------------------------------------------------ 2. recognizer
+def _enc(d, n):
+    return nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 8, 4 * d, 0.1, batch_first=True, norm_first=True, activation="gelu"), n)
+
+
 class Rec(nn.Module):
-    def __init__(self, d=512):
+    """flat: blocks over the W windows, mean-pooled. unet: W -> W/2 -> W/4 (average pooling between levels), then back
+    up (nearest upsampling + skip connection + one block per level); the read-out concatenates the mean of every level
+    (coarse W/4, middle W/2, fine W), so the classifier sees short and long time scales."""
+    def __init__(self):
         super().__init__()
-        self.inp = nn.Sequential(nn.LayerNorm(2048), nn.Linear(2048, d)); self.pos = nn.Parameter(torch.zeros(1, 8, d))
-        self.block = nn.TransformerEncoder(nn.TransformerEncoderLayer(d, 8, 4 * d, 0.1, batch_first=True, norm_first=True,
-                                                                      activation="gelu"), 1)
-        self.norm = nn.LayerNorm(d); self.drop = nn.Dropout(0.2)
-        self.outs = nn.ModuleList(nn.Linear(d, n) for n in SIZES)
+        d = a.d
+        self.inp = nn.Sequential(nn.LayerNorm(2048), nn.Linear(2048, d)); self.pos = nn.Parameter(torch.zeros(1, W, d))
+        if a.arch == "flat":
+            self.block = _enc(d, a.layers); k = 1
+        else:
+            assert W % 4 == 0, "--win must be a multiple of 4 for the U-Net"
+            self.e1, self.e2, self.mid = _enc(d, a.layers), _enc(d, a.layers), _enc(d, a.layers)
+            self.p2 = nn.Parameter(torch.zeros(1, W // 2, d)); self.p3 = nn.Parameter(torch.zeros(1, W // 4, d))
+            self.f2, self.f1 = nn.Linear(2 * d, d), nn.Linear(2 * d, d)
+            self.d2, self.d1 = _enc(d, 1), _enc(d, 1); k = 3
+        self.norm = nn.LayerNorm(k * d); self.drop = nn.Dropout(0.2)
+        self.outs = nn.ModuleList(nn.Linear(k * d, n) for n in SIZES)
+
+    def levels(self, x):
+        """the token states of every level, coarse to fine (unet) or the single level (flat)."""
+        h = self.inp((x.float() - mu) / sd) + self.pos
+        if a.arch == "flat":
+            return [self.block(h)]
+        s1 = self.e1(h)                                                          # [B, W, d]
+        s2 = self.e2(F.avg_pool1d(s1.transpose(1, 2), 2).transpose(1, 2) + self.p2)   # [B, W/2, d]
+        m = self.mid(F.avg_pool1d(s2.transpose(1, 2), 2).transpose(1, 2) + self.p3)   # [B, W/4, d]
+        u2 = self.d2(self.f2(torch.cat([m.repeat_interleave(2, 1), s2], -1)))
+        u1 = self.d1(self.f1(torch.cat([u2.repeat_interleave(2, 1), s1], -1)))
+        return [m, u2, u1]
 
     def forward(self, x):
-        h = self.norm(self.block(self.inp((x.float() - mu) / sd) + self.pos)).mean(1)
+        h = self.norm(torch.cat([l.mean(1) for l in self.levels(x)], -1))
         return [o(self.drop(h)) for o in self.outs]
 
 
@@ -177,7 +215,8 @@ for k in range(a.folds):
 m = fit(torch.arange(len(Y["train"]), device=dev), seed=99)
 pred_va = predict(m, Xg["validation"]); prob_va = probs(m, Xg["validation"])
 ACC = {"train_out_of_fold": acc(pred_tr, Y["train"]), "validation": acc(pred_va, Y["validation"])}
-print(f"recognizer top-1 accuracy: {ACC}", flush=True)
+print(f"recognizer ({a.arch}, {a.layers} layers, width {a.d}, {W} windows, {sum(p.numel() for p in m.parameters()) / 1e6:.1f}M parameters) "
+      f"top-1 accuracy: {ACC}", flush=True)
 
 
 # ------------------------------------------------------------------ 3. action history per segment
@@ -200,7 +239,7 @@ res = {"acc": ACC, "K": a.K, "sizes": SIZES}
 for s, p, pr in (("train", pred_tr, prob_tr), ("validation", pred_va, prob_va)):
     H = histories(segs[s])
     res[s] = {"y": Y[s].cpu(), "pred": p.cpu(), "prob": pr.cpu(), "hist": H,
-              "seg": torch.from_numpy(X[s]).float().max(1).values.half()}      # [n, 2048] TSM features of each segment
+              "seg": torch.from_numpy(X[s].max(1))}      # [n, 2048] TSM features of each segment
     n = (H >= 0).sum(1).float()
     print(f"{s}: past actions per segment mean {n.mean():.1f}, median {n.median():.0f}, max {n.max():.0f}, "
           f"at the cap ({a.K}) {(n == a.K).float().mean():.1%}, none {(n == 0).float().mean():.1%}", flush=True)
