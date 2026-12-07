@@ -35,6 +35,8 @@ ap.add_argument("q3"); ap.add_argument("tsm")
 ap.add_argument("--rows", default="q_last,q_rec,q_hist@18,q_hist@27,q_hist@36,tsm_hist,fuse,fuse_kd,tsm_kd")
 ap.add_argument("--seeds", type=int, default=3)
 ap.add_argument("--seed0", type=int, default=0, help="first seed (repeat runs: 10, 20, ...); saved files are still numbered _seed0.._seed{n-1}")
+ap.add_argument("--hist_keep", type=int, default=-1, help="override the ':5' of t_hist in the rows: keep the last N history "
+                "windows of the video bank (0 = all); for banks built with other window sizes (01_bank.py --hist_n / --hist_span)")
 ap.add_argument("--d", type=int, default=512)
 ap.add_argument("--blocks", type=int, default=2)
 ap.add_argument("--epochs", type=int, default=20)
@@ -341,6 +343,8 @@ def tokens(D, groups, idx, hsrc="true:8"):
             m = D["h_m"][idx][:, -L:]
         else:
             g, _, keep = g.partition(":")                      # "t_hist:5" = only the 5 most recent history windows
+            if keep and a.hist_keep >= 0:
+                keep = str(a.hist_keep) if a.hist_keep else ""
             x = D[g][idx]
             m = D[g + "_m"][idx] if g + "_m" in D else torch.ones(len(idx), x.shape[1], dtype=torch.bool, device=dev)
             N = x.shape[1]

@@ -22,6 +22,10 @@ ap = argparse.ArgumentParser()
 ap.add_argument("lmdb"); ap.add_argument("csvs"); ap.add_argument("out")
 ap.add_argument("--view", default="C10119_rgb")
 ap.add_argument("--limit", type=int, default=0, help="smoke test: only the first N recordings")
+ap.add_argument("--rec_n", type=int, default=8, help="tokens over the recent span (default 8 windows of 0.25 s)")
+ap.add_argument("--rec_s", type=float, default=2, help="recent span in seconds")
+ap.add_argument("--hist_n", type=int, default=30, help="history windows over the history span (default 30 windows of 2 s)")
+ap.add_argument("--hist_span", type=float, default=60, help="history span in seconds")
 ap.add_argument("--fut_s", type=int, default=2, help="seconds of future stored for the teacher (windows of 0.25 s)")
 ap.add_argument("--drop_missing", action="store_true", help="keep only segments that have features (head-mounted views: not every "
                 "recording has them); the kept row numbers are saved as 'orig_idx'")
@@ -29,8 +33,8 @@ ap.add_argument("--subset_from", default="", help="another bank made with --drop
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 FPS = 30
-REC = np.linspace(-60, 0, 9).round().astype(int)                     # 8 windows over the last 2 s
-HIST = np.linspace(-1800, 0, 31).round().astype(int)                  # 30 windows of 2 s over the last 60 s
+REC = np.linspace(-FPS * a.rec_s, 0, a.rec_n + 1).round().astype(int)                     # 8 windows over the last 2 s
+HIST = np.linspace(-FPS * a.hist_span, 0, a.hist_n + 1).round().astype(int)                  # 30 windows of 2 s over the last 60 s
 FUT = np.linspace(1, 30 * a.fut_s, 4 * a.fut_s + 1).round().astype(int)  # 0.25-s windows over the next fut_s seconds (default 8 over 2 s)
 
 
@@ -58,8 +62,8 @@ for s, rows in segs.items():
         by_seq[r[0]].append((s, i))
 print({s: len(r) for s, r in segs.items()}, f"segments in {len(by_seq)} recordings", flush=True)
 
-store = {s: {"recent": np.zeros((len(r), 8, 2048), np.float16), "hist": np.zeros((len(r), 30, 2048), np.float16),
-             "hist_mask": np.zeros((len(r), 30), bool), "fut": np.zeros((len(r), 4 * a.fut_s, 2048), np.float16),
+store = {s: {"recent": np.zeros((len(r), a.rec_n, 2048), np.float16), "hist": np.zeros((len(r), a.hist_n, 2048), np.float16),
+             "hist_mask": np.zeros((len(r), a.hist_n), bool), "fut": np.zeros((len(r), 4 * a.fut_s, 2048), np.float16),
              "found": np.zeros(len(r), bool)} for s, r in segs.items()}
 
 
