@@ -175,7 +175,7 @@ def hmode(hm):
 PSUM = sum(SIZES)                    # soft history token = recognizer probabilities (action | verb | object)
 R = torch.load(a.recog) if a.recog else None
 if R:
-    print(f"recognizer top-1 accuracy: {R['acc']}", flush=True)
+    print(f"recognizer top-1 accuracy: {R['acc']}" + (" | soft history = RE-READ labels (hprob)" if "hprob" in R["train"] else ""), flush=True)
     for s_ in ("train", "validation"):
         assert torch.equal(R[s_]["y"], Q[s_]["y"]), f"{s_}: recog and VLM banks differ"
 
@@ -234,6 +234,8 @@ def gpu_data(layer):
                 out[s][f"h_n{p}"] = torch.where(ok[..., None], v, pad).to(dev)
             if "prob" in R[s]:
                 out[s]["prob"] = R[s]["prob"].to(dev)                          # [n, PSUM], gathered per batch
+            if "hprob" in R[s]:                                              # 06_recog.py --reread: the last 8 past actions as
+                out[s]["hprob"] = R[s]["hprob"].to(dev)                      # relabelled at THIS segment's cut, [n, 8, PSUM]
             m_ = ok.clone(); m_[:, -1] = True                               # last slot always on ("no history" token)
             out[s]["h_m"] = m_.to(dev)
     if a.text:
@@ -337,7 +339,11 @@ def tokens(D, groups, idx, hsrc="true:8"):
                 x = torch.where((torch.rand(H.shape, device=dev) < p)[..., None], hard, soft)
             elif src in ("soft", "seg"):
                 H = D["h_idx"][idx][:, -L:]
-                x = D["prob" if src == "soft" else "seg"][H.clamp(min=0)] * (H >= 0)[..., None]
+                if src == "soft" and "hprob" in D:                 # re-read history: labels as read at this segment's cut
+                    assert L <= D["hprob"].shape[1], "the re-read file holds 8 history slots"
+                    x = D["hprob"][idx][:, -L:] * (H >= 0)[..., None]
+                else:
+                    x = D["prob" if src == "soft" else "seg"][H.clamp(min=0)] * (H >= 0)[..., None]
             else:
                 x = D["h_" + src][idx][:, -L:]
             m = D["h_m"][idx][:, -L:]

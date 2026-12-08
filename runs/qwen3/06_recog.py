@@ -33,6 +33,10 @@ ap.add_argument("--d", type=int, default=512)
 ap.add_argument("--layers", type=int, default=1, help="flat: number of blocks; unet: blocks per encoder level")
 ap.add_argument("--ctx", type=int, default=0, help="sequence-aware recognizer: each segment also sees the --ctx segments of the same "
                 "recording that ended before it (0 = each segment alone, as before)")
+ap.add_argument("--reread", type=int, default=0, help="re-read the history at every anticipation point: for each segment, the last "
+                "--reread actions that ended before its cut are read TOGETHER (each sees the ones before AND after it, all before "
+                "the cut) and all relabelled. Saves 'hprob' = the labels of the last 8 of them as read at that point. Needs --base")
+ap.add_argument("--base", default="", help="--reread: recog.pt of a per-segment recognizer (its labels are kept in the file and compared with)")
 ap.add_argument("--ctx_layers", type=int, default=2, help="blocks of the transformer over the sequence of segments")
 ap.add_argument("--cache", default="", help="file for the segment features of this --win (built once, reused by later runs)")
 ap.add_argument("--fold_by", default="rec", choices=["rec", "toy"], help="out-of-fold groups for the train predictions: recordings, or "
@@ -113,6 +117,22 @@ mu = Xg["train"][:4000].float().mean((0, 1)); sd = Xg["train"][:4000].float().st
 
 
 
+# ------------------------------------------------------------------ action history per segment (used at the end, and by --reread)
+def histories(rows):
+    H = torch.full((len(rows), a.K), -1, dtype=torch.long)
+    per = collections.defaultdict(list)
+    for i, r in enumerate(rows):
+        per[r[0]].append(i)
+    for seq, ids in per.items():
+        ends = sorted(ids, key=lambda i: rows[i][2])
+        for i in ids:
+            cut = rows[i][1] - 30
+            past = [j for j in ends if rows[j][2] <= cut][-a.K:]
+            if past:
+                H[i, a.K - len(past):] = torch.tensor(past)
+    return H
+
+
 
 def contexts(rows):
     """[n, ctx+1] segment indices: the ctx segments of the same recording that ENDED before this one (oldest first,
@@ -132,6 +152,11 @@ def contexts(rows):
 
 
 CTX = {s: contexts(segs[s]) for s in segs} if a.ctx else None
+KH = 8                                                            # history slots the anticipation model reads
+if a.reread:
+    assert not a.ctx and a.base and KH <= a.reread <= a.K, "--reread needs --base, no --ctx, and 8 <= reread <= K"
+    HIST = {s: histories(segs[s]) for s in segs}
+    CTX = {s: HIST[s][:, -a.reread:].to(dev) for s in segs}      # the last --reread actions before each segment's cut (-1 = none)
 
 
 def inputs(s, idx):
@@ -140,7 +165,10 @@ def inputs(s, idx):
     if not a.ctx:
         return (Xg[s][idx],)
     c = CTX[s][idx]
-    return Xg[s][c.clamp(min=0)], c < 0
+    pad = c < 0
+    if a.reread:                                                   # a segment with no past action: keep one (empty) slot so attention has something
+        pad = pad.clone(); pad[:, -1] &= ~pad.all(1)
+    return Xg[s][c.clamp(min=0)], pad
 
 
 # ------------------------------------------------------------------ 2. recognizer
@@ -165,8 +193,8 @@ class Rec(nn.Module):
             self.f2, self.f1 = nn.Linear(2 * d, d), nn.Linear(2 * d, d)
             self.d2, self.d1 = _enc(d, 1), _enc(d, 1); k = 3
         self.norm = nn.LayerNorm(k * d); self.drop = nn.Dropout(0.2)
-        if a.ctx:                                                    # a second transformer over the sequence of segments
-            self.cin = nn.Linear(k * d, d); self.cpos = nn.Parameter(torch.zeros(1, a.ctx + 1, d))
+        if a.ctx or a.reread:                                        # a second transformer over the sequence of segments
+            self.cin = nn.Linear(k * d, d); self.cpos = nn.Parameter(torch.zeros(1, a.reread or a.ctx + 1, d))
             self.cblock = _enc(d, a.ctx_layers); self.cnorm = nn.LayerNorm(d); k = 1
         self.outs = nn.ModuleList(nn.Linear(k * d, n) for n in SIZES)
 
@@ -183,11 +211,11 @@ class Rec(nn.Module):
         return [m, u2, u1]
 
     def forward(self, x, pad=None):
-        if a.ctx:                                                    # x [B, ctx+1, W, 2048], pad [B, ctx+1] (True = no segment)
+        if a.ctx or a.reread:                                        # x [B, S, W, 2048], pad [B, S] (True = no segment)
             B, S = x.shape[:2]
             v = self.norm(torch.cat([l.mean(1) for l in self.levels(x.flatten(0, 1))], -1)).view(B, S, -1)
             h = self.cblock(self.cin(v) + self.cpos, src_key_padding_mask=pad)
-            h = self.cnorm(h[:, -1])                                 # read out at the segment itself (last position)
+            h = self.cnorm(h if a.reread else h[:, -1])              # --ctx: read out at the segment itself (last position); --reread: every position
         else:
             h = self.norm(torch.cat([l.mean(1) for l in self.levels(x)], -1))
         return [o(self.drop(h)) for o in self.outs]
@@ -196,6 +224,8 @@ class Rec(nn.Module):
 def fit(idx, seed=0):
     torch.manual_seed(seed)
     m = Rec().to(dev)
+    if a.reread:
+        idx = idx[(CTX["train"][idx] >= 0).any(1)]                 # segments with at least one past action
     opt = torch.optim.AdamW(m.parameters(), lr=3e-4, weight_decay=0.05)
     steps = a.epochs * math.ceil(len(idx) / 256)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, 3e-4, total_steps=steps, pct_start=0.1)
@@ -205,7 +235,12 @@ def fit(idx, seed=0):
         for s in range(0, len(perm), 256):
             b = perm[s:s + 256]
             lg = m(*inputs("train", b))
-            loss = sum(F.cross_entropy(lg[j].float(), Y["train"][b, j], label_smoothing=0.1) for j in range(3))
+            if a.reread:                                           # every past action in the window is labelled
+                c = CTX["train"][b]; ok = c >= 0
+                lg = [l[ok] for l in lg]; yb = Y["train"][c.clamp(min=0)][ok]
+            else:
+                yb = Y["train"][b]
+            loss = sum(F.cross_entropy(lg[j].float(), yb[:, j], label_smoothing=0.1) for j in range(3))
             opt.zero_grad(); loss.backward(); opt.step(); sched.step()
     return m
 
@@ -251,6 +286,48 @@ if a.fold_by == "toy":                                           # recording nam
 else:
     fold_of = {q: i % a.folds for i, q in enumerate(seqs)}
 fold = torch.tensor([fold_of[r[0]] for r in segs["train"]], device=dev)
+if a.reread:
+    @torch.no_grad()
+    def reread_probs(m, split, idx):
+        m.eval()
+        out = []
+        for s in range(0, len(idx), BS):
+            out.append(torch.cat([o[:, -KH:].float().softmax(-1) for o in m(*inputs(split, idx[s:s + BS]))], -1).half())
+        return torch.cat(out)
+
+    hp_tr = torch.zeros(len(Y["train"]), KH, sum(SIZES), dtype=torch.float16, device=dev)
+    for k in range(a.folds):
+        m = fit((fold != k).nonzero().flatten(), seed=k)
+        te = (fold == k).nonzero().flatten()
+        hp_tr[te] = reread_probs(m, "train", te)
+        print(f"fold {k + 1}/{a.folds} done | {(time.time() - t0) / 60:.1f} min", flush=True)
+    m = fit(torch.arange(len(Y["train"]), device=dev), seed=99)
+    hp_va = reread_probs(m, "validation", torch.arange(len(Y["validation"]), device=dev))
+    B = torch.load(a.base, weights_only=False)
+    print(f"re-read recognizer: the last {a.reread} past actions read together ({a.ctx_layers} sequence layers), "
+          f"{sum(p.numel() for p in m.parameters()) / 1e6:.1f}M parameters. Top-1 action accuracy of the labels in the last {KH} "
+          f"history slots (slot 1 = the most recent past action), re-read vs the per-segment recognizer {a.base}:", flush=True)
+    ACC = {"base": B["acc"]}
+    for s, hp in (("train", hp_tr), ("validation", hp_va)):
+        H8 = HIST[s][:, -KH:].to(dev); ok = H8 >= 0
+        true = Y[s][H8.clamp(min=0)][..., 0]
+        new = hp[..., :SIZES[0]].float().argmax(-1) == true
+        old = B[s]["pred"].to(dev)[H8.clamp(min=0)][..., 0] == true
+        f = lambda c, mk: round(100 * (c & mk).sum().item() / max(mk.sum().item(), 1), 1)   # noqa: E731
+        ACC[s] = {"reread": f(new, ok), "base": f(old, ok)}
+        print(f"  {s}{' (out-of-fold)' if s == 'train' else ''}: all slots  re-read {ACC[s]['reread']}  per-segment {ACC[s]['base']}", flush=True)
+        for j in range(1, KH + 1):
+            mk = torch.zeros_like(ok); mk[:, -j] = ok[:, -j]
+            print(f"    slot {j}: re-read {f(new, mk)}  per-segment {f(old, mk)}  ({mk.sum().item()} labels)", flush=True)
+    res = {"acc": ACC, "K": a.K, "sizes": SIZES, "reread": a.reread}
+    for s, hp in (("train", hp_tr), ("validation", hp_va)):
+        assert torch.equal(B[s]["y"], Y[s].cpu()) and torch.equal(B[s]["hist"][:, -KH:], HIST[s][:, -KH:]), "--base is from another segment list / history"
+        res[s] = {"y": Y[s].cpu(), "pred": B[s]["pred"], "prob": B[s]["prob"], "hist": HIST[s], "seg": torch.from_numpy(X[s].max(1)),
+                  "hprob": hp.cpu()}                               # [n, 8, classes]: the last 8 past actions as read at this segment's cut
+    torch.save(res, os.path.join(a.out, "recog.pt"))
+    print(f"saved {os.path.join(a.out, 'recog.pt')} | done in {(time.time() - t0) / 60:.1f} min")
+    raise SystemExit
+
 pred_tr = torch.zeros_like(Y["train"])
 prob_tr = torch.zeros(len(Y["train"]), sum(SIZES), dtype=torch.float16, device=dev)
 for k in range(a.folds):
@@ -264,22 +341,6 @@ pred_va = predict(m, "validation", va); prob_va = probs(m, "validation", va)
 ACC = {"train_out_of_fold": acc(pred_tr, Y["train"]), "validation": acc(pred_va, Y["validation"])}
 print(f"recognizer ({a.arch}, {a.layers} layers, width {a.d}, {W} windows, {"each segment alone" if not a.ctx else f"sees the {a.ctx} segments before it ({a.ctx_layers} sequence layers)"}, {sum(p.numel() for p in m.parameters()) / 1e6:.1f}M parameters) "
       f"top-1 accuracy: {ACC}", flush=True)
-
-
-# ------------------------------------------------------------------ 3. action history per segment
-def histories(rows):
-    H = torch.full((len(rows), a.K), -1, dtype=torch.long)
-    per = collections.defaultdict(list)
-    for i, r in enumerate(rows):
-        per[r[0]].append(i)
-    for seq, ids in per.items():
-        ends = sorted(ids, key=lambda i: rows[i][2])
-        for i in ids:
-            cut = rows[i][1] - 30
-            past = [j for j in ends if rows[j][2] <= cut][-a.K:]
-            if past:
-                H[i, a.K - len(past):] = torch.tensor(past)
-    return H
 
 
 res = {"acc": ACC, "K": a.K, "sizes": SIZES}
