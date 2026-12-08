@@ -162,7 +162,7 @@ if a.reread:
 def inputs(s, idx):
     """what the recognizer gets for segments idx of split s: their windows, or (ctx > 0) the windows of the
     preceding segments too, with a mask for the missing ones."""
-    if not a.ctx:
+    if not (a.ctx or a.reread):
         return (Xg[s][idx],)
     c = CTX[s][idx]
     pad = c < 0
@@ -245,7 +245,7 @@ def fit(idx, seed=0):
     return m
 
 
-BS = 1024 if not a.ctx else 128
+BS = 128 if (a.ctx or a.reread) else 1024
 
 
 @torch.no_grad()
