@@ -36,6 +36,10 @@ ap.add_argument("--ctx", type=int, default=0, help="sequence-aware recognizer: e
 ap.add_argument("--reread", type=int, default=0, help="re-read the history at every anticipation point: for each segment, the last "
                 "--reread actions that ended before its cut are read TOGETHER (each sees the ones before AND after it, all before "
                 "the cut) and all relabelled. Saves 'hprob' = the labels of the last 8 of them as read at that point. Needs --base")
+ap.add_argument("--after", type=int, default=0, help="with --ctx: the recognizer of one action may also see up to --after actions that came "
+                "AFTER it (trained with a random number of them, 0..after, one label per window as in --ctx). At every anticipation "
+                "point each of the last 8 past actions is then relabelled with the later past actions it has by then (slot k has k-1). "
+                "Saves 'hprob' like --reread. Needs --base, and --after >= 7")
 ap.add_argument("--reread_loss", default="all", choices=["all", "last"], help="--reread: train on every past action of the window, or "
                 "only on the most recent one (diagnostic: then the task is the --ctx recognizer's, through the re-read code)")
 ap.add_argument("--base", default="", help="--reread: recog.pt of a per-segment recognizer (its labels are kept in the file and compared with)")
@@ -161,12 +165,37 @@ if a.reread:
     CTX = {s: HIST[s][:, -a.reread:].to(dev) for s in segs}      # the last --reread actions before each segment's cut (-1 = none)
 
 
-def inputs(s, idx):
+if a.after:
+    assert a.ctx and a.base and not a.reread and a.after >= KH - 1, "--after needs --ctx, --base and at least 7"
+    HIST = {s: histories(segs[s]) for s in segs}
+
+    def afters(rows):
+        """[n, after]: the next actions of the same recording in end order (the order of the history), -1 = none."""
+        A = torch.full((len(rows), a.after), -1, dtype=torch.long)
+        per = collections.defaultdict(list)
+        for i, r in enumerate(rows):
+            per[r[0]].append(i)
+        for ids in per.values():
+            ids = sorted(ids, key=lambda i: rows[i][2])
+            for k, i in enumerate(ids):
+                nxt = ids[k + 1:k + 1 + a.after]
+                A[i, :len(nxt)] = torch.tensor(nxt, dtype=torch.long)
+        return A.to(dev)
+
+    AFT = {s: afters(segs[s]) for s in segs}
+
+
+def inputs(s, idx, na=None, aft=None):
     """what the recognizer gets for segments idx of split s: their windows, or (ctx > 0) the windows of the
     preceding segments too, with a mask for the missing ones."""
     if not (a.ctx or a.reread):
         return (Xg[s][idx],)
     c = CTX[s][idx]
+    if a.after:                                                    # + the later actions: the first na of the next ones, or the given ones
+        if aft is None:
+            aft = AFT[s][idx].clone()
+            aft[torch.arange(a.after, device=dev)[None] >= na[:, None]] = -1
+        c = torch.cat([c, aft], 1)
     pad = c < 0
     if a.reread:                                                   # a segment with no past action: keep one (empty) slot so attention has something
         pad = pad.clone(); pad[:, -1] &= ~pad.all(1)
@@ -196,7 +225,7 @@ class Rec(nn.Module):
             self.d2, self.d1 = _enc(d, 1), _enc(d, 1); k = 3
         self.norm = nn.LayerNorm(k * d); self.drop = nn.Dropout(0.2)
         if a.ctx or a.reread:                                        # a second transformer over the sequence of segments
-            self.cin = nn.Linear(k * d, d); self.cpos = nn.Parameter(torch.zeros(1, a.reread or a.ctx + 1, d))
+            self.cin = nn.Linear(k * d, d); self.cpos = nn.Parameter(torch.zeros(1, a.reread or a.ctx + 1 + a.after, d))
             self.cblock = _enc(d, a.ctx_layers); self.cnorm = nn.LayerNorm(d); k = 1
         self.outs = nn.ModuleList(nn.Linear(k * d, n) for n in SIZES)
 
@@ -217,7 +246,7 @@ class Rec(nn.Module):
             B, S = x.shape[:2]
             v = self.norm(torch.cat([l.mean(1) for l in self.levels(x.flatten(0, 1))], -1)).view(B, S, -1)
             h = self.cblock(self.cin(v) + self.cpos, src_key_padding_mask=pad)
-            h = self.cnorm(h if a.reread else h[:, -1])              # --ctx: read out at the segment itself (last position); --reread: every position
+            h = self.cnorm(h if a.reread else h[:, a.ctx])           # --ctx: read out at the segment itself (position ctx; later actions, if any, follow it); --reread: every position
         else:
             h = self.norm(torch.cat([l.mean(1) for l in self.levels(x)], -1))
         return [o(self.drop(h)) for o in self.outs]
@@ -236,7 +265,7 @@ def fit(idx, seed=0):
         perm = idx[torch.randperm(len(idx), device=dev)]
         for s in range(0, len(perm), 256):
             b = perm[s:s + 256]
-            lg = m(*inputs("train", b))
+            lg = m(*inputs("train", b, torch.randint(0, a.after + 1, (len(b),), device=dev) if a.after else None))
             if a.reread:                                           # every past action in the window is labelled
                 c = CTX["train"][b]; ok = c >= 0
                 if a.reread_loss == "last":
@@ -290,10 +319,22 @@ if a.fold_by == "toy":                                           # recording nam
 else:
     fold_of = {q: i % a.folds for i, q in enumerate(seqs)}
 fold = torch.tensor([fold_of[r[0]] for r in segs["train"]], device=dev)
-if a.reread:
+if a.reread or a.after:
     @torch.no_grad()
     def reread_probs(m, split, idx):
         m.eval()
+        if a.after:                                                # slot k (k-th most recent past action) is read with the k-1 past actions after it
+            Hd = HIST[split].to(dev)[idx]
+            out = torch.zeros(len(idx), KH, sum(SIZES), dtype=torch.float16, device=dev)
+            for k in range(1, KH + 1):
+                j = Hd[:, -k]
+                aft = torch.full((len(idx), a.after), -1, dtype=torch.long, device=dev)
+                if k > 1:
+                    aft[:, :k - 1] = Hd[:, -k + 1:]
+                for s in range(0, len(idx), BS):
+                    o = m(*inputs(split, j[s:s + BS].clamp(min=0), aft=aft[s:s + BS]))
+                    out[s:s + BS, KH - k] = torch.cat([x.float().softmax(-1) for x in o], -1).half()
+            return out
         out = []
         for s in range(0, len(idx), BS):
             out.append(torch.cat([o[:, -KH:].float().softmax(-1) for o in m(*inputs(split, idx[s:s + BS]))], -1).half())
@@ -308,7 +349,9 @@ if a.reread:
     m = fit(torch.arange(len(Y["train"]), device=dev), seed=99)
     hp_va = reread_probs(m, "validation", torch.arange(len(Y["validation"]), device=dev))
     B = torch.load(a.base, weights_only=False)
-    print(f"re-read recognizer: the last {a.reread} past actions read together ({a.ctx_layers} sequence layers), "
+    print((f"re-read recognizer: the last {a.reread} past actions read together" if a.reread else
+           f"re-read recognizer: each past action sees the {a.ctx} actions before it and the later past actions (up to {a.after})") +
+          f" ({a.ctx_layers} sequence layers), "
           f"{sum(p.numel() for p in m.parameters()) / 1e6:.1f}M parameters. Top-1 action accuracy of the labels in the last {KH} "
           f"history slots (slot 1 = the most recent past action), re-read vs the per-segment recognizer {a.base}:", flush=True)
     ACC = {"base": B["acc"]}
@@ -323,7 +366,7 @@ if a.reread:
         for j in range(1, KH + 1):
             mk = torch.zeros_like(ok); mk[:, -j] = ok[:, -j]
             print(f"    slot {j}: re-read {f(new, mk)}  per-segment {f(old, mk)}  ({mk.sum().item()} labels)", flush=True)
-    res = {"acc": ACC, "K": a.K, "sizes": SIZES, "reread": a.reread}
+    res = {"acc": ACC, "K": a.K, "sizes": SIZES, "reread": a.reread, "after": a.after}
     for s, hp in (("train", hp_tr), ("validation", hp_va)):
         assert torch.equal(B[s]["y"], Y[s].cpu()) and torch.equal(B[s]["hist"][:, -KH:], HIST[s][:, -KH:]), "--base is from another segment list / history"
         res[s] = {"y": Y[s].cpu(), "pred": B[s]["pred"], "prob": B[s]["prob"], "hist": HIST[s], "seg": torch.from_numpy(X[s].max(1)),
