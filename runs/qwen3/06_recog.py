@@ -36,6 +36,8 @@ ap.add_argument("--ctx", type=int, default=0, help="sequence-aware recognizer: e
 ap.add_argument("--reread", type=int, default=0, help="re-read the history at every anticipation point: for each segment, the last "
                 "--reread actions that ended before its cut are read TOGETHER (each sees the ones before AND after it, all before "
                 "the cut) and all relabelled. Saves 'hprob' = the labels of the last 8 of them as read at that point. Needs --base")
+ap.add_argument("--reread_loss", default="all", choices=["all", "last"], help="--reread: train on every past action of the window, or "
+                "only on the most recent one (diagnostic: then the task is the --ctx recognizer's, through the re-read code)")
 ap.add_argument("--base", default="", help="--reread: recog.pt of a per-segment recognizer (its labels are kept in the file and compared with)")
 ap.add_argument("--ctx_layers", type=int, default=2, help="blocks of the transformer over the sequence of segments")
 ap.add_argument("--cache", default="", help="file for the segment features of this --win (built once, reused by later runs)")
@@ -237,6 +239,8 @@ def fit(idx, seed=0):
             lg = m(*inputs("train", b))
             if a.reread:                                           # every past action in the window is labelled
                 c = CTX["train"][b]; ok = c >= 0
+                if a.reread_loss == "last":
+                    ok[:, :-1] = False
                 lg = [l[ok] for l in lg]; yb = Y["train"][c.clamp(min=0)][ok]
             else:
                 yb = Y["train"][b]
