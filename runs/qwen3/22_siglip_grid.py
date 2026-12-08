@@ -5,7 +5,7 @@ no square crop) on the 4 recent frames of every segment (a101_vlm json: -1.5, -1
 G x G grid (row-major), and the encoder's pooled vector is kept as well.
 --motion F (e.g. 0.4): instead of the whole frame, the encoder gets a crop of F x width by F x height placed where the
 pixels changed most across the clip's 4 frames (sum of absolute differences between consecutive frames, top 10 % of the
-change, centre of mass). One box per clip, the same for its 4 frames; no learning. With --limit, <out>/crop_check.jpg
+change; --motion_at peak = the densest hand-sized spot, mass = the centre of mass, which the body pulls away from the hands). One box per clip, the same for its 4 frames; no learning. With --limit, <out>/crop_check.jpg
 shows a few last frames with the box (top) and the crop (bottom).
 Saves <out>/vit.pt in the format of 16_dino_grid.py, so 04_probe.py reads it with --dino (rows dino_t10_kd, ...):
   {split: {"rec": [n, 4, G*G, D] fp16, "rec_cls": [n, 4, D] fp16, "y": [n, 3], "ids"}}, segment order as the TSM bank.
@@ -28,6 +28,7 @@ ap.add_argument("--model", default="google/siglip2-so400m-patch16-naflex")
 ap.add_argument("--frames_dir", default="frames", help="folder under <vlm> with the frames (frames = 448 x 252)")
 ap.add_argument("--patches", type=int, default=576, help="max patches per frame (the encoder's working resolution)")
 ap.add_argument("--motion", type=float, default=0, help="0 = whole frame; F = crop of F x the frame, centred on the motion of the clip")
+ap.add_argument("--motion_at", default="peak", choices=["peak", "mass"], help="where the box goes: the densest hand-sized spot of change, or the centre of mass of all change")
 ap.add_argument("--grid", type=int, default=3)
 ap.add_argument("--bs", type=int, default=64, help="segments per batch (4 frames each)")
 ap.add_argument("--limit", type=int, default=0)
@@ -47,8 +48,11 @@ def motion_box(ims):
     w = np.clip(d - np.percentile(d, 90), 0, None)
     if w.sum() < 1e-6:
         cx, cy = 0.5, 0.5                                          # nothing moved: centre of the frame
-    else:
+    elif a.motion_at == "mass":                                    # centre of mass of the change (pulled towards the body)
         cy = float((w.sum(1) * (np.arange(54) + 0.5)).sum() / w.sum() / 54); cx = float((w.sum(0) * (np.arange(96) + 0.5)).sum() / w.sum() / 96)
+    else:                                                          # densest spot: the hand-sized window (1/6 of the frame) with most change
+        m = F.avg_pool2d(torch.from_numpy(w)[None, None], (9, 15), stride=1, padding=(4, 7))[0, 0]
+        i = int(m.argmax()); cy, cx = (i // 96 + 0.5) / 54, (i % 96 + 0.5) / 96
     W, H = ims[0].size
     bw, bh = int(a.motion * W) // 16 * 16, int(a.motion * H) // 16 * 16
     x0 = int(min(max(cx * W - bw / 2, 0), W - bw)); y0 = int(min(max(cy * H - bh / 2, 0), H - bh))
