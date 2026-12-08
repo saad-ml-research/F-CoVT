@@ -18,6 +18,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("csvs"); ap.add_argument("out")
 ap.add_argument("--view", default="C10119_rgb")
 ap.add_argument("--limit", type=int, default=0)
+ap.add_argument("--index_only", action="store_true", help="only write the json index files and report which frames are missing on disk (no download)")
 a = ap.parse_args()
 REPO = "cvml-nus/assembly101"
 TMP = os.path.join(a.out, "_tmp")
@@ -60,6 +61,16 @@ if a.limit:
     todo = todo[: a.limit]
 print({s: len(r) for s, r in segs.items()}, f"segments | {len(seqs)} recordings, {sum(len(v) for v in need.values())} frames"
       f" | {len(todo)} recordings to do", flush=True)
+
+if a.index_only:
+    miss = {s: sum(not os.path.exists(os.path.join(FR, s, f"{f:06d}.jpg")) for f in need[s]) for s in seqs}
+    bad = [s for s in seqs if miss[s]]
+    rec_miss = sum(not os.path.exists(os.path.join(FR, q["seq"], f"{f:06d}.jpg")) for rows in segs.values() for q in rows for f in q["recent"])
+    print(f"index files written. frames missing on disk: {sum(miss.values())} of {sum(len(v) for v in need.values())}, in {len(bad)} recordings; "
+          f"recordings without a .done mark: {len(todo)}; missing among the RECENT frames (the ones SigLIP 2 reads): {rec_miss}")
+    for s in bad[:10]:
+        print(f"  {s}: {miss[s]} of {len(need[s])} missing")
+    raise SystemExit
 
 ready = queue.Queue(maxsize=2)
 
