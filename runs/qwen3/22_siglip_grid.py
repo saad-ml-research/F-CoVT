@@ -3,6 +3,10 @@ no square crop) on the 4 recent frames of every segment (a101_vlm json: -1.5, -1
 --patches sets how many 16-px patches a frame is cut into, i.e. the resolution the encoder works at
 (576 -> about 512 x 288, 1024 -> about 688 x 384); the frame is resized to fit. The patch map is average-pooled to a
 G x G grid (row-major), and the encoder's pooled vector is kept as well.
+--motion F (e.g. 0.4): instead of the whole frame, the encoder gets a crop of F x width by F x height placed where the
+pixels changed most across the clip's 4 frames (sum of absolute differences between consecutive frames, top 10 % of the
+change, centre of mass). One box per clip, the same for its 4 frames; no learning. With --limit, <out>/crop_check.jpg
+shows a few last frames with the box (top) and the crop (bottom).
 Saves <out>/vit.pt in the format of 16_dino_grid.py, so 04_probe.py reads it with --dino (rows dino_t10_kd, ...):
   {split: {"rec": [n, 4, G*G, D] fp16, "rec_cls": [n, 4, D] fp16, "y": [n, 3], "ids"}}, segment order as the TSM bank.
 usage: python 22_siglip_grid.py /workspace/data/a101_vlm /workspace/outputs/siglip2 [--frames_dir frames] [--patches 576]
@@ -12,9 +16,10 @@ import argparse, json, os, time
 os.environ.setdefault("HF_HOME", "/workspace/hf")
 os.environ.setdefault("OMP_NUM_THREADS", "8")
 from concurrent.futures import ThreadPoolExecutor
+import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image
+from PIL import Image, ImageDraw
 from transformers import AutoImageProcessor, Siglip2VisionModel
 
 ap = argparse.ArgumentParser()
@@ -22,6 +27,7 @@ ap.add_argument("vlm"); ap.add_argument("out")
 ap.add_argument("--model", default="google/siglip2-so400m-patch16-naflex")
 ap.add_argument("--frames_dir", default="frames", help="folder under <vlm> with the frames (frames = 448 x 252)")
 ap.add_argument("--patches", type=int, default=576, help="max patches per frame (the encoder's working resolution)")
+ap.add_argument("--motion", type=float, default=0, help="0 = whole frame; F = crop of F x the frame, centred on the motion of the clip")
 ap.add_argument("--grid", type=int, default=3)
 ap.add_argument("--bs", type=int, default=64, help="segments per batch (4 frames each)")
 ap.add_argument("--limit", type=int, default=0)
@@ -34,8 +40,31 @@ D = model.config.hidden_size
 pool = ThreadPoolExecutor(8)
 
 
-def prep(paths):
+def motion_box(ims):
+    """(x0, y0, x1, y1) of the crop: a.motion x the frame, centred on where the 4 frames differ most."""
+    g = [np.asarray(im.convert("L").resize((96, 54), Image.BILINEAR), np.float32) for im in ims]
+    d = sum(np.abs(g[i + 1] - g[i]) for i in range(len(g) - 1))
+    w = np.clip(d - np.percentile(d, 90), 0, None)
+    if w.sum() < 1e-6:
+        cx, cy = 0.5, 0.5                                          # nothing moved: centre of the frame
+    else:
+        cy = float((w.sum(1) * (np.arange(54) + 0.5)).sum() / w.sum() / 54); cx = float((w.sum(0) * (np.arange(96) + 0.5)).sum() / w.sum() / 96)
+    W, H = ims[0].size
+    bw, bh = int(a.motion * W) // 16 * 16, int(a.motion * H) // 16 * 16
+    x0 = int(min(max(cx * W - bw / 2, 0), W - bw)); y0 = int(min(max(cy * H - bh / 2, 0), H - bh))
+    return x0, y0, x0 + bw, y0 + bh
+
+
+def clip_images(paths):
+    """the 4 frames of one clip, whole or cut to the clip's motion box."""
     ims = [Image.open(p).convert("RGB") for p in paths]
+    if a.motion:
+        box = motion_box(ims); ims = [im.crop(box) for im in ims]
+    return ims
+
+
+def prep(clips):
+    ims = [im for c in clips for im in clip_images(c)]
     return proc(images=ims, max_num_patches=a.patches, return_tensors="pt")
 
 
@@ -43,10 +72,10 @@ first = True
 
 
 @torch.no_grad()
-def encode(paths):
-    """list of image paths -> grid [n, G*G, D], pooled [n, D]."""
+def encode(clips):
+    """list of clips (4 image paths each) -> grid [4n, G*G, D], pooled [4n, D]."""
     global first
-    parts = list(pool.map(prep, [paths[i:i + 32] for i in range(0, len(paths), 32)]))
+    parts = list(pool.map(prep, [clips[i:i + 8] for i in range(0, len(clips), 8)]))
     out = []
     for inp in parts:
         px = inp["pixel_values"].cuda().to(torch.bfloat16); am = inp["pixel_attention_mask"].cuda(); sh = inp["spatial_shapes"].cuda()
@@ -57,7 +86,7 @@ def encode(paths):
         g = F.adaptive_avg_pool2d(t, G).flatten(2).transpose(1, 2)
         out.append((g.half().cpu(), o.pooler_output.float().half().cpu()))
         if first:
-            print(f"frame {Image.open(paths[0]).size} -> {h} x {w} patches of {model.config.patch_size} px ({h * w} tokens, {D}-d) "
+            print(f"frame {Image.open(clips[0][0]).size}{f', motion crop {a.motion} x the frame' if a.motion else ''} -> {h} x {w} patches of {model.config.patch_size} px ({h * w} tokens, {D}-d) "
                   f"-> pooled to {G} x {G}", flush=True); first = False
     return torch.cat([o[0] for o in out]), torch.cat([o[1] for o in out])
 
@@ -71,12 +100,23 @@ for split in ("train", "validation"):
     for s in range(0, n, a.bs):
         batch = data[s:s + a.bs]
         assert all(len(q["recent"]) == 4 for q in batch)
-        g, c = encode([img(q, f) for q in batch for f in q["recent"]])
+        g, c = encode([[img(q, f) for f in q["recent"]] for q in batch])
         R[s:s + len(batch)] = g.view(len(batch), 4, G * G, D); RC[s:s + len(batch)] = c.view(len(batch), 4, D)
         if (s // a.bs) % 50 == 0:
             done = s + len(batch); el = time.time() - t0
             print(f"{split}: {done}/{n} segments | {el / 60:.1f} min | ~{(n - done) * el / max(done, 1) / 60:.0f} min left in {split}", flush=True)
     res[split] = {"rec": R, "rec_cls": RC, "y": torch.tensor([q["y"] for q in data]), "ids": [q["id"] for q in data]}
     t0 = time.time()
+if a.motion and a.limit:                                           # a sheet to look at: last frame with the box / the crop
+    pick = data[:: max(1, len(data) // 8)][:8]
+    sheet = Image.new("RGB", (480 * len(pick), 544))
+    for i, q in enumerate(pick):
+        ims = [Image.open(img(q, f)).convert("RGB") for f in q["recent"]]
+        box = motion_box(ims); full = ims[-1].resize((480, 270))
+        k = 480 / ims[-1].size[0]
+        ImageDraw.Draw(full).rectangle([round(v * k) for v in box], outline=(255, 0, 0), width=3)
+        sheet.paste(full, (480 * i, 0)); sheet.paste(ims[-1].crop(box).resize((480, 270)), (480 * i, 274))
+    sheet.save(os.path.join(a.out, "crop_check.jpg"), quality=90)
+    print("saved", os.path.join(a.out, "crop_check.jpg"))
 torch.save(res, os.path.join(a.out, "vit.pt"))
 print(f"saved {os.path.join(a.out, 'vit.pt')} | model {a.model}, {D}-d, {a.patches} patches per frame, grid {G} x {G}, frames from {a.frames_dir}")
