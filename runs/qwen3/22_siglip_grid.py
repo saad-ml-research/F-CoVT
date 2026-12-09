@@ -27,6 +27,8 @@ ap.add_argument("vlm"); ap.add_argument("out")
 ap.add_argument("--model", default="google/siglip2-so400m-patch16-naflex")
 ap.add_argument("--frames_dir", default="frames", help="folder under <vlm> with the frames (frames = 448 x 252)")
 ap.add_argument("--patches", type=int, default=576, help="max patches per frame (the encoder's working resolution)")
+ap.add_argument("--which", default="recent", choices=["recent", "hist", "both"], help="recent = the 4 frames of the last 1.5 s; hist = the 8 older "
+                "frames over the last minute (-60 ... -7.5 s before the cut; a frame before the video start = zeros); both = hist then recent")
 ap.add_argument("--motion", type=float, default=0, help="0 = whole frame; F = crop of F x the frame, centred on the motion of the clip")
 ap.add_argument("--motion_at", default="peak", choices=["peak", "mass"], help="where the box goes: the densest hand-sized spot of change, or the centre of mass of all change")
 ap.add_argument("--grid", type=int, default=3)
@@ -76,10 +78,10 @@ first = True
 
 
 @torch.no_grad()
-def encode(clips):
-    """list of clips (4 image paths each) -> grid [4n, G*G, D], pooled [4n, D]."""
+def encode(clips, chunk=8):
+    """list of clips (lists of image paths) -> grid [images, G*G, D], pooled [images, D], in order."""
     global first
-    parts = list(pool.map(prep, [clips[i:i + 8] for i in range(0, len(clips), 8)]))
+    parts = list(pool.map(prep, [clips[i:i + chunk] for i in range(0, len(clips), chunk)]))
     out = []
     for inp in parts:
         px = inp["pixel_values"].cuda().to(torch.bfloat16); am = inp["pixel_attention_mask"].cuda(); sh = inp["spatial_shapes"].cuda()
@@ -100,12 +102,27 @@ res, t0 = {}, time.time()
 for split in ("train", "validation"):
     data = json.load(open(os.path.join(a.vlm, f"{split}.json")))[: a.limit or None]
     n = len(data)
-    R = torch.zeros(n, 4, G * G, D, dtype=torch.float16); RC = torch.zeros(n, 4, D, dtype=torch.float16)
+    NF = {"recent": 4, "hist": 8, "both": 12}[a.which]
+    R = torch.zeros(n, NF, G * G, D, dtype=torch.float16); RC = torch.zeros(n, NF, D, dtype=torch.float16)
     for s in range(0, n, a.bs):
         batch = data[s:s + a.bs]
         assert all(len(q["recent"]) == 4 for q in batch)
-        g, c = encode([[img(q, f) for f in q["recent"]] for q in batch])
-        R[s:s + len(batch)] = g.view(len(batch), 4, G * G, D); RC[s:s + len(batch)] = c.view(len(batch), 4, D)
+        if a.which == "recent":
+            g, c = encode([[img(q, f) for f in q["recent"]] for q in batch])
+            R[s:s + len(batch)] = g.view(len(batch), 4, G * G, D); RC[s:s + len(batch)] = c.view(len(batch), 4, D)
+        else:                                                      # older frames, right-aligned in 8 slots (oldest first); missing = zeros
+            assert not a.motion, "--motion is for the recent frames"
+            where, paths = [], []
+            for i, q in enumerate(batch):
+                h = q["hist"][-8:]
+                fr = [None] * (8 - len(h)) + h + (q["recent"] if a.which == "both" else [])
+                for j, f in enumerate(fr):
+                    if f is not None:
+                        where.append((s + i, j)); paths.append([img(q, f)])
+            if paths:
+                g, c = encode(paths, chunk=32)
+                ii = torch.tensor([w[0] for w in where]); jj = torch.tensor([w[1] for w in where])
+                R[ii, jj] = g; RC[ii, jj] = c
         if (s // a.bs) % 50 == 0:
             done = s + len(batch); el = time.time() - t0
             print(f"{split}: {done}/{n} segments | {el / 60:.1f} min | ~{(n - done) * el / max(done, 1) / 60:.0f} min left in {split}", flush=True)
@@ -123,4 +140,5 @@ if a.motion and a.limit:                                           # a sheet to 
     sheet.save(os.path.join(a.out, "crop_check.jpg"), quality=90)
     print("saved", os.path.join(a.out, "crop_check.jpg"))
 torch.save(res, os.path.join(a.out, "vit.pt"))
+print(f"frames per clip: {a.which} ({NF} slots), filled {(R.abs().sum((2, 3)) > 0).float().mean():.2f} of them in validation")
 print(f"saved {os.path.join(a.out, 'vit.pt')} | model {a.model}, {D}-d, {a.patches} patches per frame, grid {G} x {G}, frames from {a.frames_dir}")
