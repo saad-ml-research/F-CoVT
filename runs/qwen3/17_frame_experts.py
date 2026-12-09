@@ -149,21 +149,44 @@ def make_sam():
 
 def make_hands():
     import mediapipe as mp
-    det = mp.solutions.hands.Hands(static_image_mode=True, max_num_hands=2, min_detection_confidence=0.3, model_complexity=1)
+
+    def token(hands):
+        """hands = [(label 'Left'/'Right', score, joints [21, 3] image-normalized)] -> [2, 64]"""
+        tok = np.zeros((2, 64), np.float32)
+        for label, score, j in hands:
+            slot = 0 if label == "Left" else 1
+            if tok[slot, 0] and tok[slot, 1] >= score:
+                continue
+            rel = (j[1:] - j[:1]) * np.array([10, 10, 10], np.float32)            # hands are small: scale up
+            tok[slot] = np.concatenate([[1.0, score], j[0, :2], rel.ravel()])
+        return tok
+
+    if hasattr(mp, "solutions"):                                   # older mediapipe
+        det = mp.solutions.hands.Hands(static_image_mode=True, max_num_hands=2, min_detection_confidence=0.3, model_complexity=1)
+
+        def detect(x):
+            r = det.process(x)
+            if not r.multi_hand_landmarks:
+                return []
+            return [(hd.classification[0].label, hd.classification[0].score, np.array([[p.x, p.y, p.z] for p in lm.landmark], np.float32))
+                    for lm, hd in zip(r.multi_hand_landmarks, r.multi_handedness)]
+    else:                                                          # newer mediapipe: Tasks API, the hand-landmarker model file
+        import urllib.request
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
+        mp_file = os.path.join(a.out, "hand_landmarker.task")
+        if not os.path.exists(mp_file):
+            urllib.request.urlretrieve("https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task", mp_file)
+        det = vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
+            base_options=mp_python.BaseOptions(model_asset_path=mp_file), num_hands=2, min_hand_detection_confidence=0.3))
+
+        def detect(x):
+            r = det.detect(mp.Image(image_format=mp.ImageFormat.SRGB, data=np.ascontiguousarray(x)))
+            return [(hd[0].category_name, hd[0].score, np.array([[p.x, p.y, p.z] for p in lm], np.float32))
+                    for lm, hd in zip(r.hand_landmarks, r.handedness)]
 
     def one(img):
-        x = np.asarray(img.resize((img.width * 2, img.height * 2), Image.BICUBIC))
-        r = det.process(x)
-        tok = np.zeros((2, 64), np.float32)
-        if r.multi_hand_landmarks:
-            for lm, hd in zip(r.multi_hand_landmarks, r.multi_handedness):
-                c = hd.classification[0]; slot = 0 if c.label == "Left" else 1
-                if tok[slot, 0] and tok[slot, 1] >= c.score:
-                    continue
-                j = np.array([[p.x, p.y, p.z] for p in lm.landmark], np.float32)        # 21 x 3, x/y image-normalized
-                rel = (j[1:] - j[:1]) * np.array([10, 10, 10], np.float32)            # hands are small: scale up
-                tok[slot] = np.concatenate([[1.0, c.score], j[0, :2], rel.ravel()])
-        return tok
+        return token(detect(np.asarray(img.resize((img.width * 2, img.height * 2), Image.BICUBIC))))
 
     def enc(imgs):
         return {"g2": torch.from_numpy(np.stack([one(i) for i in imgs]))}
