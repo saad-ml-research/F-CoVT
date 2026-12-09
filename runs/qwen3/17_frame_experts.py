@@ -27,10 +27,13 @@ ap = argparse.ArgumentParser()
 ap.add_argument("vlm"); ap.add_argument("out")
 ap.add_argument("--experts", default="dino,depth,sam,hands")
 ap.add_argument("--bs", type=int, default=32)
+ap.add_argument("--hw", default="252,448", help="DINOv2 input height,width (multiples of 14). 252,448 = the 16:9 frames; 336,448 for 4:3 frames")
 ap.add_argument("--limit", type=int, default=0)
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 GRIDS = (1, 2, 3, 4)
+DH, DW = [int(v) for v in a.hw.split(",")]
+assert DH % 14 == 0 and DW % 14 == 0
 pool_io = ThreadPoolExecutor(16)
 data = {s: json.load(open(os.path.join(a.vlm, f"{s}.json")))[: a.limit or None] for s in ("train", "validation")}
 path = lambda q: os.path.join(a.vlm, "frames", q["seq"], f"{q['recent'][3]:06d}.jpg")   # noqa: E731  frame at 0 s
@@ -74,10 +77,10 @@ def make_dino():
 
     @torch.no_grad()
     def enc(imgs):
-        x = torch.from_numpy(np.stack([np.asarray(i.resize((448, 252), Image.BICUBIC)) for i in imgs])).cuda()
+        x = torch.from_numpy(np.stack([np.asarray(i.resize((DW, DH), Image.BICUBIC)) for i in imgs])).cuda()
         x = ((x.permute(0, 3, 1, 2).float() / 255 - mean) / std).to(torch.bfloat16)
         h = m(pixel_values=x).last_hidden_state.float()
-        p = h[:, -18 * 32:].reshape(len(x), 18, 32, -1).permute(0, 3, 1, 2)
+        p = h[:, -(DH // 14) * (DW // 14):].reshape(len(x), DH // 14, DW // 14, -1).permute(0, 3, 1, 2)
         out = grids(p); out["g1"] = h[:, :1]                                    # g1 = CLS
         return out
     return enc

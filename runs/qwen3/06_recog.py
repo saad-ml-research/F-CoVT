@@ -36,6 +36,8 @@ ap.add_argument("--ctx", type=int, default=0, help="sequence-aware recognizer: e
 ap.add_argument("--reread", type=int, default=0, help="re-read the history at every anticipation point: for each segment, the last "
                 "--reread actions that ended before its cut are read TOGETHER (each sees the ones before AND after it, all before "
                 "the cut) and all relabelled. Saves 'hprob' = the labels of the last 8 of them as read at that point. Needs --base")
+ap.add_argument("--subset_from", default="", help="a video bank made with runs/tsm/01_bank.py --drop_missing (other camera views: not every "
+                "recording has features): keep exactly its clips, in its order, so the history lines up with that bank")
 ap.add_argument("--after", type=int, default=0, help="with --ctx: the recognizer of one action may also see up to --after actions that came "
                 "AFTER it (trained with a random number of them, 0..after, one label per window as in --ctx). At every anticipation "
                 "point each of the last 8 past actions is then relabelled with the later past actions it has by then (slot k has k-1). "
@@ -69,6 +71,14 @@ def rows_of(split):
 
 
 segs = {s: rows_of(s) for s in ("train", "validation")}
+if a.subset_from:
+    for s in segs:
+        b = torch.load(os.path.join(a.subset_from, f"{s}.pt"))
+        want = set(zip(b["seq"], b["start"].tolist()))
+        segs[s] = [r for r in segs[s] if (r[0], r[1]) in want]
+        assert len(segs[s]) == len(b["y"]) and torch.equal(torch.tensor([r[3:6] for r in segs[s]]), b["y"].long()), \
+            f"{s}: the clips kept here and the bank's clips differ ({len(segs[s])} vs {len(b['y'])})"
+        del b
 by_seq = collections.defaultdict(list)
 for s, rows in segs.items():
     for i, r in enumerate(rows):

@@ -138,6 +138,11 @@ for _r in a.rows.split(","):
         for _x in _t:
             GROUPS.setdefault("x_" + _x, len(GROUPS))
         ROWS[_b] = ROWS["fuse_t10_noqh_kd"] + ["x_" + _x for _x in _t]
+    if _b.startswith("tx_") and _b.endswith("_kd"):               # tx_dino9_sam4_kd = the video-only model (no VLM tokens) + expert tokens
+        _t = _b[3:-3].split("_")
+        for _x in _t:
+            GROUPS.setdefault("x_" + _x, len(GROUPS))
+        ROWS[_b] = ROWS["tsm_t10"] + ["x_" + _x for _x in _t]
 # hand pose: P = student gets the last 4 s of hand motion; F = teacher (oracleP) also sees hands past + next 2 s
 ROWS["fuse_kdP"], ROWS["fuse_kdF"], ROWS["fuse_kdPF"] = ROWS["fuse_kd"] + ["p_past"], ROWS["fuse_kd"], ROWS["fuse_kd"] + ["p_past"]
 ROWS["fuse_kdPA"] = ROWS["fuse_kdP"]          # A = + auxiliary output: forecast the next 2 s of hand motion (real target)
