@@ -138,6 +138,9 @@ for _r in a.rows.split(","):
         for _x in _t:
             GROUPS.setdefault("x_" + _x, len(GROUPS))
         ROWS[_b] = ROWS["fuse_t10_noqh_kd"] + ["x_" + _x for _x in _t]
+    if _b.startswith("fr_") and _b.endswith("_kd"):               # fr_<variant>_kd = the video-only model + a variant of the 12 frames
+        GROUPS.setdefault("v_" + _b[3:-3], len(GROUPS))          # tokens (8 older + 4 recent; --dino file from 22_siglip_grid.py --which both)
+        ROWS[_b] = ["v_" + _b[3:-3]] + ROWS["tsm_t10"]
     if _b.startswith("tx_") and _b.endswith("_kd"):               # tx_dino9_sam4_kd = the video-only model (no VLM tokens) + expert tokens
         _t = _b[3:-3].split("_")
         for _x in _t:
@@ -194,6 +197,7 @@ cache = {}
 TDIM = [0]                     # (PCA dim + 1) of the text-style tokens, set when --texts is loaded
 HDIM = [0]                     # values per hand-pose step, set when --hands is loaded
 DDIM = [0]                     # DINOv2 width, set when --dino is loaded
+DF = [0]                       # frames per clip in the --dino file (12 = 8 older + 4 recent: enables the fr_* variant rows)
 EXP_DIMS = []                  # padded widths of the single-frame expert tokens (one input layer each)
 
 
@@ -285,6 +289,17 @@ def gpu_data(layer):
             assert torch.equal(DB[s]["y"], Q[s]["y"]), f"{s}: DINO and VLM banks differ"
             n = len(DB[s]["y"])
             out[s]["d_rec"] = ((DB[s]["rec"].float() - md) / sd).half().reshape(n, -1, DDIM[0]).to(dev)
+            DF[0] = DB[s]["rec"].shape[1]
+            if DF[0] == 12:                                        # what the fr_* variants need besides the tokens themselves
+                mc, sc = stats(DB["train"]["rec_cls"])
+                out[s]["d_cls"] = ((DB[s]["rec_cls"].float() - mc) / sc).half().to(dev)                    # one pooled token per frame
+                out[s]["v_miss"] = (DB[s]["rec"][:, :8].float().abs().sum((2, 3)) == 0).to(dev)           # older frame before the video start
+                gen = torch.Generator().manual_seed(0)
+                out[s]["v_perm"] = torch.randperm(n, generator=gen).to(dev)                                # another clip, for 'mis'
+                out[s]["v_order"] = torch.rand(n, 12, generator=gen).argsort(1).to(dev)                    # a fixed random frame order per clip, for 'shuf'
+        if DF[0] == 12:
+            print(f"12-frame tokens loaded: {tuple(DB['train']['rec'].shape)}; older frames missing (before the video start): "
+                  f"{out['validation']['v_miss'].float().mean():.2f} of validation slots", flush=True)
     if a.hands:
         HB = torch.load(a.hands)
         HDIM[0] = HB["train"]["past"].shape[-1]
@@ -313,9 +328,45 @@ def gpu_data(layer):
     return out
 
 
+def vtokens(D, v, idx):
+    """a variant of the 12 SigLIP 2 frames of each clip (frames 0-7 = older, -60 ... -7.5 s; 8-11 = recent, -1.5 ... 0 s; 9 cells each):
+    both = all 12 | old = the 8 older | rec = the 4 recent | near = 4 nearest older + recent | far = 4 farthest older + recent
+    mis = the older frames of ANOTHER clip + the clip's own recent frames (control)
+    shuf = the 12 frames in a fixed random order per clip | cls = one pooled token per frame (no spatial grid)
+    diff = per cell, last frame (0 s) minus each older frame (0 where the older frame does not exist) | diffrec = diff + the recent frames"""
+    B = len(idx); x = D["d_rec"][idx]; W = x.shape[-1]
+    assert DF[0] == 12, "fr_* rows need a 12-frame --dino file (22_siglip_grid.py --which both)"
+    x = x.view(B, 12, -1, W)
+    if v == "cls":
+        return D["d_cls"][idx]
+    if v == "old":
+        x = x[:, :8]
+    elif v == "rec":
+        x = x[:, 8:]
+    elif v == "near":
+        x = x[:, 4:]
+    elif v == "far":
+        x = torch.cat([x[:, :4], x[:, 8:]], 1)
+    elif v == "mis":
+        x = torch.cat([D["d_rec"][D["v_perm"][idx]].view(B, 12, -1, W)[:, :8], x[:, 8:]], 1)
+    elif v == "shuf":
+        x = x.gather(1, D["v_order"][idx][:, :, None, None].expand(-1, -1, x.shape[2], W))
+    elif v in ("diff", "diffrec"):
+        d = (x[:, 11:12] - x[:, :8]) * (~D["v_miss"][idx])[:, :, None, None]
+        x = d if v == "diff" else torch.cat([d, x[:, 8:]], 1)
+    else:
+        assert v == "both", f"unknown frame variant {v}"
+    return x.reshape(B, -1, W)
+
+
 def tokens(D, groups, idx, hsrc="true:8"):
     xs, ms, kinds, posi = [], [], [], []
     for g in groups:
+        if g.startswith("v_"):
+            x = vtokens(D, g[2:], idx); n = x.shape[1]
+            xs.append(x); ms.append(torch.ones(len(idx), n, dtype=torch.bool, device=dev))
+            kinds.append(torch.full((n,), GROUPS[g], device=dev)); posi.append(torch.arange(n, device=dev))
+            continue
         if g == "th":
             x = D["th"][idx]; n = x.shape[1]
             xs.append(x); ms.append(torch.ones(len(idx), n, dtype=torch.bool, device=dev))
