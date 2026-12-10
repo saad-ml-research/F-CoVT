@@ -20,18 +20,23 @@ ap.add_argument("bank"); ap.add_argument("out")
 ap.add_argument("--view", required=True)
 ap.add_argument("--workers", type=int, default=4)
 ap.add_argument("--limit_rec", type=int, default=0)
+ap.add_argument("--hist", action="store_true", help="also the 8 older frames over the last minute (-60 ... -7.5 s), as a101_vlm has for "
+                "the fixed camera; frames already on disk are kept, only the missing ones are read from the video")
 a = ap.parse_args()
 FR, TMP = os.path.join(a.out, "frames"), os.path.join(a.out, "_tmp")
 os.makedirs(FR, exist_ok=True)
 REC = [-45, -30, -15, 0]
+HIST = [-1800 + 225 * i for i in range(8)] if a.hist else []      # -60 s ... -7.5 s
+MARK = ".done12" if a.hist else ".done"
 need = {}
 for s in ("train", "validation"):
     b = torch.load(os.path.join(a.bank, f"{s}.pt"))
     rows = []
     for i, (seq, st, y) in enumerate(zip(b["seq"], b["start"].tolist(), b["y"].tolist())):
         cut = st - 30
-        rows.append({"id": f"{s[:2]}{i}", "seq": seq, "start": st, "y": y, "recent": [max(0, cut + o) for o in REC], "hist": []})
-        need.setdefault(seq, set()).update(rows[-1]["recent"])
+        rows.append({"id": f"{s[:2]}{i}", "seq": seq, "start": st, "y": y, "recent": [max(0, cut + o) for o in REC],
+                     "hist": [cut + o for o in HIST if cut + o >= 0]})
+        need.setdefault(seq, set()).update(rows[-1]["recent"] + rows[-1]["hist"])
     json.dump(rows, open(os.path.join(a.out, f"{s}.json"), "w"))
     print(f"{s}: {len(rows)} clips", flush=True)
     del b
@@ -41,7 +46,7 @@ print(f"{sum(len(need[r]) for r in recs)} frames in {len(recs)} recordings, view
 
 def work(rec):
     d = os.path.join(FR, rec)
-    if os.path.exists(os.path.join(d, ".done")):
+    if os.path.exists(os.path.join(d, MARK)):
         return rec, 0, ""
     os.makedirs(d, exist_ok=True)
     err = ""
@@ -55,7 +60,7 @@ def work(rec):
         return rec, -1, err
     vr = decord.VideoReader(p, num_threads=4)
     fps, n = vr.get_avg_fps(), len(vr)                           # labels count 30-fps frames
-    fr30 = sorted(need[rec])
+    fr30 = [f for f in sorted(need[rec]) if not os.path.exists(os.path.join(d, f"{f:06d}.jpg"))]
     idx = [min(n - 1, round(f * fps / 30)) for f in fr30]
     size = None
     for c in range(0, len(idx), 32):
@@ -64,8 +69,8 @@ def work(rec):
             im.save(os.path.join(d, f"{f:06d}.jpg"), quality=92)
     del vr
     shutil.rmtree(os.path.join(TMP, rec), ignore_errors=True)
-    open(os.path.join(d, ".done"), "w").close()
-    return rec, len(fr30), f"{size[0]} x {size[1]}, {fps:.0f} fps, {n} video frames"
+    open(os.path.join(d, MARK), "w").close()
+    return rec, len(fr30), (f"{size[0]} x {size[1]}, " if size else "") + f"{fps:.0f} fps, {n} video frames"
 
 
 t0, done, bad = time.time(), 0, []
