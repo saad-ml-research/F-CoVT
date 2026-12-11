@@ -20,6 +20,7 @@ ap.add_argument("root"); ap.add_argument("out")
 ap.add_argument("--view", default="exo", choices=["exo", "ego"])
 ap.add_argument("--stride_s", type=float, default=16 / 30)
 ap.add_argument("--win_s", type=float, default=32 / 30)
+ap.add_argument("--uid_file", default="", help="keep only these takes (one take uid per line, e.g. from 00_pick.py)")
 ap.add_argument("--scenarios", default="", help="comma list of parent tasks to keep (default: all with a name)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
@@ -36,16 +37,19 @@ def files_of(uid):
         return None
     exo = os.path.join(FD, f"{uid}_{t['best_exo']}_0.pt")
     ego = sorted(glob.glob(os.path.join(FD, f"{uid}_aria*_rgb.pt")))
+    if a.view == "exo" and a.uid_file:                              # a fixed-camera subset: the head-camera file is not needed
+        return (exo, ego[0] if ego else None) if os.path.exists(exo) else None
     return (exo, ego[0]) if os.path.exists(exo) and ego else None
 
 
 ann = {s: json.load(open(os.path.join(a.root, "annotations", f"keystep_{f}.json")))["annotations"] for s, f in (("train", "train"), ("validation", "val"))}
 keep_sc = set(a.scenarios.split(",")) if a.scenarios else None
+keep_u = set(open(a.uid_file).read().split()) if a.uid_file else None
 rows = {s: [] for s in ann}; dropped = {s: 0 for s in ann}
 for s, A in ann.items():
     for uid, v in A.items():
         f = files_of(uid)
-        if f is None or (keep_sc and takes[uid]["parent_task_name"] not in keep_sc):
+        if (keep_u is not None and uid not in keep_u) or f is None or (keep_sc and takes[uid]["parent_task_name"] not in keep_sc):
             dropped[s] += 1; continue
         for g in sorted(v["segments"], key=lambda g: (g["start_time"], g["end_time"])):
             rows[s].append((uid, float(g["start_time"]), float(g["end_time"]), int(g["step_unique_id"]), f[0 if a.view == "exo" else 1]))
