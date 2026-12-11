@@ -71,6 +71,8 @@ ap.add_argument("--tf_end", type=float, default=0.6, help="+hAS rows: share of t
 ap.add_argument("--ho_rec", default="", help="a101_vlm train.json: pick the held-out 10%% by RECORDING (whole videos) instead of by segment")
 ap.add_argument("--gen_fut", default="", help="gen_fut.pt from 18_future_diffusion.py: rows oracle@<name> = the oracle reading IMAGINED futures (mean probability over the samples)")
 ap.add_argument("--experts", default="", help="name=path,... from 17_frame_experts.py: rows ex_<name><k>_..._kd (single-frame expert tokens on the no-history model)")
+ap.add_argument("--mem", default="", help="long frame memories, name=path[,name=path] (25_frame_memory.py): rows fm_<name>_kd "
+                "(video + memory) and frm_<name>_kd (video + the 12 frames + memory); one pooled SigLIP 2 token per frame, tagged with its time before the cut")
 ap.add_argument("--dino", default="", help="dino.pt from 16_dino_grid.py: rows dino_* / both_* (plain-ViT frame tokens, group d_rec)")
 ap.add_argument("--recog", default="", help="recog.pt from 06_recog.py: enables history rows (+hT, +hTP, +hP)")
 a = ap.parse_args()
@@ -141,6 +143,12 @@ for _r in a.rows.split(","):
     if _b.startswith("fr_") and _b.endswith("_kd"):               # fr_<variant>_kd = the video-only model + a variant of the 12 frames
         GROUPS.setdefault("v_" + _b[3:-3], len(GROUPS))          # tokens (8 older + 4 recent; --dino file from 22_siglip_grid.py --which both)
         ROWS[_b] = ["v_" + _b[3:-3]] + ROWS["tsm_t10"]
+    if (_b.startswith("fm_") or _b.startswith("frm_")) and _b.endswith("_kd"):   # a long frame memory, without / with the 12 frames
+        _m = _b.split("_", 1)[1][:-3]
+        GROUPS.setdefault("m_" + _m, len(GROUPS))
+        if _b.startswith("frm_"):
+            GROUPS.setdefault("v_both", len(GROUPS))
+        ROWS[_b] = ["m_" + _m] + (["v_both"] if _b.startswith("frm_") else []) + ROWS["tsm_t10"]
     if _b.startswith("tx_") and _b.endswith("_kd"):               # tx_dino9_sam4_kd = the video-only model (no VLM tokens) + expert tokens
         _t = _b[3:-3].split("_")
         for _x in _t:
@@ -197,6 +205,9 @@ cache = {}
 TDIM = [0]                     # (PCA dim + 1) of the text-style tokens, set when --texts is loaded
 HDIM = [0]                     # values per hand-pose step, set when --hands is loaded
 DDIM = [0]                     # DINOv2 width, set when --dino is loaded
+MDIM = [0]                     # width of a memory token (frame feature + 16 time features), set when --mem is loaded
+MFREQ = torch.tensor([0.25, 0.5, 1, 2, 4, 8, 16, 32])   # moved to the GPU when --mem is loaded
+MEMT = {}                      # name -> standardized table of frame features [T, D] on the GPU
 DF = [0]                       # frames per clip in the --dino file (12 = 8 older + 4 recent: enables the fr_* variant rows)
 EXP_DIMS = []                  # padded widths of the single-frame expert tokens (one input layer each)
 
@@ -300,6 +311,20 @@ def gpu_data(layer):
         if DF[0] == 12:
             print(f"12-frame tokens loaded: {tuple(DB['train']['rec'].shape)}; older frames missing (before the video start): "
                   f"{out['validation']['v_miss'].float().mean():.2f} of validation slots", flush=True)
+    if a.mem:
+        global MFREQ
+        MFREQ = MFREQ.to(dev)
+        for spec in a.mem.split(","):
+            mname, mpath = spec.split("=")
+            MB = torch.load(mpath)
+            tb = MB["table"].float(); mm, ms = tb.mean(0, keepdim=True), tb.std(0, keepdim=True).clamp(min=1e-4)
+            MEMT[mname] = ((tb - mm) / ms).half().to(dev); MDIM[0] = tb.shape[1] + 16
+            for s in ("train", "validation"):
+                assert torch.equal(MB[s]["y"], Q[s]["y"]), f"{s}: memory {mname} and the video bank differ"
+                out[s]["m_" + mname + "_idx"] = MB[s]["idx"].to(dev); out[s]["m_" + mname + "_ago"] = MB[s]["ago"].to(dev)
+            print(f"frame memory {mname}: {MB['train']['idx'].shape[1]} slots, {(MB['validation']['idx'] >= 0).float().sum(1).mean():.1f} frames per "
+                  f"validation clip, oldest {MB['validation']['ago'].max(1).values.median():.0f} s before the cut (median)", flush=True)
+            del MB, tb
     if a.hands:
         HB = torch.load(a.hands)
         HDIM[0] = HB["train"]["past"].shape[-1]
@@ -362,6 +387,13 @@ def vtokens(D, v, idx):
 def tokens(D, groups, idx, hsrc="true:8"):
     xs, ms, kinds, posi = [], [], [], []
     for g in groups:
+        if g.startswith("m_"):                                     # long frame memory: one token per past frame + how long ago it was
+            mi = D[g + "_idx"][idx]; ag = D[g + "_ago"][idx]; n = mi.shape[1]
+            ph = torch.log1p(ag)[..., None] * MFREQ                # how long ago, as 16 sin / cos features of log-seconds
+            x = torch.cat([MEMT[g[2:]][mi.clamp(min=0)], ph.sin().half(), ph.cos().half()], -1) * (mi >= 0)[..., None]
+            xs.append(x); ms.append(mi >= 0)
+            kinds.append(torch.full((n,), GROUPS[g], device=dev)); posi.append(torch.arange(n, device=dev))   # slot (oldest first)
+            continue
         if g.startswith("v_"):
             x = vtokens(D, g[2:], idx); n = x.shape[1]
             xs.append(x); ms.append(torch.ones(len(idx), n, dtype=torch.bool, device=dev))
@@ -453,8 +485,11 @@ class Probe(nn.Module):
             self.hc = nn.ModuleList(nn.Linear(d, n) for n in SIZES)
         if comp:
             self.cs = nn.Parameter(torch.ones(()))
+        self.inmem = nn.Sequential(nn.LayerNorm(MDIM[0]), nn.Linear(MDIM[0], d)) if MDIM[0] else None   # frame-memory tokens (own projection; created last)
 
     def embed(self, x):
+        if MDIM[0] and x.dtype != torch.long and x.shape[-1] == MDIM[0]:
+            return self.inmem(x.float())
         if x.dtype == torch.long:                                       # hard labels
             return sum(e(x[..., j]) for j, e in enumerate(self.hemb))
         if x.shape[-1] in EXP_DIMS:
