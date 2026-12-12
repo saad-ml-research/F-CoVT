@@ -11,7 +11,8 @@ import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import FancyBboxPatch, Polygon, Rectangle
+from matplotlib.patches import FancyBboxPatch, PathPatch, Polygon, Rectangle
+from matplotlib.path import Path
 from PIL import Image
 
 ap = argparse.ArgumentParser()
@@ -99,7 +100,9 @@ def tokens(x0, y, n, color, pitch=0.155, s=0.125):
     return x0 + (n - 1) * pitch / 2
 
 
-def tbox(xc, yc, w, text, face="white", h=0.36, fs=6.0):
+def tbox(xc, yc, w, text, face="white", h=0.36, fs=6.0, fire=True):
+    if fire:
+        flame(xc - w / 2 + 0.02, yc + h / 2 + 0.03)
     ax.add_patch(FancyBboxPatch((xc - w / 2, yc - h / 2), w, h, boxstyle="round,pad=0,rounding_size=0.05", facecolor=face, edgecolor=INK, linewidth=0.8, zorder=3))
     ax.text(xc, yc - 0.01, text, ha="center", va="center", fontsize=fs, zorder=4)
 
@@ -108,7 +111,31 @@ def enc(xc, yc, text, w, h=0.32):
     """a frozen encoder: a small trapezoid sitting on an arrow, narrowing in the direction of the flow (downwards)"""
     ax.add_patch(Polygon([(xc - w / 2, yc + h / 2), (xc + w / 2, yc + h / 2), (xc + w / 2 - 0.13, yc - h / 2), (xc - w / 2 + 0.13, yc - h / 2)],
                          closed=True, facecolor=PINK, edgecolor=INK, linewidth=0.8, zorder=3))
-    ax.text(xc, yc - 0.01, text, ha="center", va="center", fontsize=5.6, zorder=4)
+    ax.text(xc - 0.13, yc - 0.01, text, ha="center", va="center", fontsize=5.6, zorder=4)
+    snow(xc + w / 2 - 0.3, yc)
+
+
+def flame(xc, yc, h=0.3):
+    """trained by us: a small flame, drawn as two filled curves"""
+    M, C = Path.MOVETO, Path.CURVE4
+    outer = [(0.50, 0.00), (0.15, 0.00), (0.02, 0.30), (0.20, 0.58), (0.24, 0.50), (0.30, 0.46), (0.36, 0.44), (0.30, 0.70), (0.42, 0.90), (0.58, 1.00),
+             (0.56, 0.80), (0.72, 0.68), (0.84, 0.50), (0.98, 0.28), (0.85, 0.00), (0.50, 0.00)]
+    inner = [(0.50, 0.05), (0.30, 0.05), (0.27, 0.22), (0.38, 0.34), (0.44, 0.41), (0.50, 0.47), (0.52, 0.58), (0.60, 0.48), (0.71, 0.36), (0.69, 0.21),
+             (0.67, 0.09), (0.60, 0.05), (0.50, 0.05)]
+    for pts, face, z in ((outer, "#ee4f23", 6), (inner, "#ffc93c", 6.1)):
+        v = [(xc + (x - 0.5) * h * 0.86, yc + (y - 0.5) * h) for x, y in pts]
+        ax.add_patch(PathPatch(Path(v, [M] + [C] * (len(v) - 1)), facecolor=face, edgecolor="none", zorder=z))
+
+
+def snow(xc, yc, r=0.11):
+    """frozen, pretrained: a small snowflake, three crossing strokes with barbs"""
+    for k in range(6):
+        t = np.pi / 2 + k * np.pi / 3; c, s_ = np.cos(t), np.sin(t)
+        ax.plot([xc, xc + r * c], [yc, yc + r * s_], color="#1f86d6", linewidth=0.75, solid_capstyle="round", zorder=6)
+        for sg in (-1, 1):
+            u = t + sg * np.pi / 3.2
+            ax.plot([xc + 0.58 * r * c, xc + 0.58 * r * c + 0.36 * r * np.cos(u)], [yc + 0.58 * r * s_, yc + 0.58 * r * s_ + 0.36 * r * np.sin(u)],
+                    color="#1f86d6", linewidth=0.6, solid_capstyle="round", zorder=6)
 
 
 def hist(xc, yc, w, h, bars, color="#7d8794"):
@@ -175,8 +202,9 @@ ax.text((XC + XF0) / 2, 4.19, "1 s", ha="center", va="center", fontsize=5.6)
 
 # =================================================================== above the tube: legend, two real frames, the teacher
 for i, (c, t) in enumerate(((T_VID, "video token"), (T_FRM, "frame token"), (T_HIS, "history token"), (T_CTX, "action vector"), (T_QRY, "query"))):
-    tokens(0.38, 7.55 - i * 0.29, 1, c, s=0.15); ax.text(0.58, 7.54 - i * 0.29, t, ha="left", va="center", fontsize=5.6)
-ax.add_patch(Polygon([(0.26, 6.18), (0.5, 6.18), (0.45, 6.03), (0.31, 6.03)], closed=True, facecolor=PINK, edgecolor=INK, linewidth=0.6, zorder=3)); ax.text(0.58, 7.54 - 5 * 0.29, "frozen encoder", ha="left", va="center", fontsize=5.6)
+    tokens(0.38, 7.62 - i * 0.26, 1, c, s=0.15); ax.text(0.58, 7.61 - i * 0.26, t, ha="left", va="center", fontsize=5.6)
+snow(0.38, 7.62 - 5 * 0.26, r=0.1); ax.text(0.58, 7.61 - 5 * 0.26, "frozen, pretrained", ha="left", va="center", fontsize=5.6)
+flame(0.38, 7.63 - 6 * 0.26, h=0.24); ax.text(0.58, 7.61 - 6 * 0.26, "trained", ha="left", va="center", fontsize=5.6)
 TW, TH = 2.5, 2.5 * 9 / 16
 for x0, im, src, cap in ((2.4, img_past, [(SEG[J] + DX, FY1 + DY), (SEG[J + 1] + DX, FY1 + DY)], f"a past action: {past_label}"),
                          (7.6, img_now, [(XC + DX - 0.06, FY1 + DY), (XC + DX, FY1 + DY)], "last observed frame")):
@@ -200,7 +228,7 @@ ax.text(13.12, 4.9, "distill", ha="left", va="center", fontsize=6.0)
 panel(0.2, 0.15, 4.4, 3.3, BG_GRAY)
 ax.text(0.4, 3.17, "Recognizer", ha="left", va="center", fontsize=8)
 xj = 3.65
-arr((xj, FY0), (xj, 2.84)); enc(xj, 3.95, "TSM", 0.8)
+arr((xj, FY0), (xj, 2.84)); enc(xj, 3.95, "TSM", 1.05)
 cw = tokens(xj - 3.5 * 0.17, 2.72, 8, T_VID, pitch=0.17, s=0.14)
 ax.text(xj - 0.12, 3.12, "8 windows", ha="right", va="center", fontsize=5.6)
 arr((xj, 2.62), (xj, 2.31)); tbox(xj, 2.12, 1.72, "Transformer, mean", fs=5.8)
@@ -221,10 +249,10 @@ ch = tokens(5.3, YT, 8, T_HIS); cfr = tokens(6.75, YT, 12, T_FRM); tokens(8.85, 
 for xc, t in ((ch, "history · 8 actions"), (cfr, "frames · 12 × 9 tokens"), (cv, "video · 5 + 8 tokens")):
     ax.text(xc, YT + 0.31, t, ha="center", va="center", fontsize=5.4)
 path([(4.16, 0.72), (4.75, 0.72), (4.75, YT), (5.3 - 0.13, YT)])                 # soft labels of the last 8 actions become history tokens
-arr((cfr, FY0), (cfr, YT + 0.5)); enc(cfr, 3.95, "SigLIP 2", 1.05)
-ax.text(cfr - 0.66, 3.95, "12 frames,\nlast 60 s", ha="right", va="center", fontsize=5.4, linespacing=1.1)
-arr((cv, FY0), (cv, YT + 0.5)); enc(cv, 3.95, "TSM", 0.8)
-ax.text(cv - 0.53, 3.95, "last 10 s", ha="right", va="center", fontsize=5.4)
+arr((cfr, FY0), (cfr, YT + 0.5)); enc(cfr, 3.95, "SigLIP 2", 1.36)
+ax.text(cfr - 0.82, 3.95, "12 frames,\nlast 60 s", ha="right", va="center", fontsize=5.4, linespacing=1.1)
+arr((cv, FY0), (cv, YT + 0.5)); enc(cv, 3.95, "TSM", 1.05)
+ax.text(cv - 0.66, 3.95, "last 10 s", ha="right", va="center", fontsize=5.4)
 tbox(8.04, YB, 5.76, "Transformer × 2", h=0.46, fs=6.6)
 for xc in (ch, cfr, cv):
     arr((xc, YT - 0.11), (xc, YB + 0.24))
